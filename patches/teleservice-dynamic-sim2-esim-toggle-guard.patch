@@ -1,0 +1,55 @@
+--- a/smali_classes3/com/android/simsettings/uicontrol/siminfocontrol/k.smali
++++ b/smali_classes3/com/android/simsettings/uicontrol/siminfocontrol/k.smali
+@@ -141,6 +141,13 @@
+ 
+     move-result v5
+ 
++    if-nez v3, :cond_dada_esim_done
++
++    invoke-static {v4, v5}, Lcom/android/simsettings/utils/DadaEsimEntryHelper;->shouldHideSimEnable(Landroid/content/Context;I)Z
++
++    move-result v3
++
++    :cond_dada_esim_done
+     sget-object v6, Lcom/android/simsettings/utils/o;->a:Ljf/b;
+ 
+     const-string v6, "context"
+--- a/smali_classes3/com/android/simsettings/uicontrol/siminfocontrol/t.smali
++++ b/smali_classes3/com/android/simsettings/uicontrol/siminfocontrol/t.smali
+@@ -3241,6 +3241,21 @@
+ .method public final V(Z)V
+     .registers 5
+ 
++    iget-object v0, p0, Lcom/android/simsettings/uicontrol/siminfocontrol/t;->l:Landroid/content/Context;
++
++    invoke-virtual {p0}, Lcom/android/simsettings/uicontrol/siminfocontrol/t;->r()I
++
++    move-result v1
++
++    invoke-static {v0, v1}, Lcom/android/simsettings/utils/DadaEsimEntryHelper;->shouldHideSimEnable(Landroid/content/Context;I)Z
++
++    move-result v0
++
++    if-eqz v0, :cond_dada_allow
++
++    return-void
++
++    :cond_dada_allow
+     const-string v0, "simInfoEnableClick currentState:"
+ 
+     const-string v1, ", mIsSimSwitchOpening="
+--- a/smali_classes3/com/android/simsettings/activity/OplusSimInfoActivity$a.smali
++++ b/smali_classes3/com/android/simsettings/activity/OplusSimInfoActivity$a.smali
+@@ -1994,6 +1994,12 @@
+     invoke-virtual {p1, p0}, Landroidx/preference/Preference;->setOnPreferenceChangeListener(Landroidx/preference/p;)V
+ 
+     :cond_8d
++    iget-object p1, p0, Lcom/android/simsettings/activity/OplusSimInfoActivity$a;->j:Landroid/content/Context;
++
++    iget-object v1, p0, Lcom/android/simsettings/activity/OplusSimInfoActivity$a;->g:Lcom/coui/appcompat/preference/COUIPreferenceCategory;
++
++    invoke-static {p0, p1, v1}, Lcom/android/simsettings/utils/DadaEsimEntryHelper;->hideSimEnableIfNeeded(Landroidx/preference/a0;Landroid/content/Context;Landroidx/preference/Preference;)V
++
+     const-string p1, "category_edit_sim_info"
+ 
+     invoke-virtual {p0, p1}, Landroidx/preference/a0;->findPreference(Ljava/lang/CharSequence;)Landroidx/preference/Preference;
