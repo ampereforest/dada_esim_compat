@@ -57,6 +57,13 @@ complete proprietary classes: integrate their additions/wrappers into authentica
 original classes with original-body relocation and full method-scope comparison.
 The B1 patch is **old-R3→v2 only**, not a stock baseline patch.
 
+Route admission (`RealReadback#safeToRoute`) vetoes airplane mode, a non-idle call and SIM states
+`UNKNOWN`/`PIN_REQUIRED`/`PUK_REQUIRED`/`NETWORK_LOCKED`. A placeholder `UNKNOWN` for a logical slot whose
+active port reads `CARD_STATE_INFO_ABSENT` (SIM 2 routed to an empty pSIM2 tray) is treated as `ABSENT`
+and logged once as `N3Safety`; the provider applies the same rule (`docs/OPENEUICC_PATCH.md`). When
+replacing only this class in a built `n3-runtime-v2.jar`, compile with `d8 --debug` so the shipped
+lambda class names stay stable, and diff every other method.
+
 ## 3. SystemServer lifecycle hook
 
 On this target the original loader was inserted in `startOtherServices` after

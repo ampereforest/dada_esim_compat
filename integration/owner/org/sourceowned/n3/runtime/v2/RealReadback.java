@@ -119,7 +119,7 @@ public final class RealReadback {
                 int call = tm.getCallState();
                 if (call != TelephonyManager.CALL_STATE_IDLE) { android.util.Log.w("N3Safety", "call=" + call); return false; }
                 for (int slot = 0; slot < 2; slot++) {
-                    int state = tm.getSimState(slot);
+                    int state = effectiveSimState(slot);
                     if (state == TelephonyManager.SIM_STATE_UNKNOWN || state == TelephonyManager.SIM_STATE_PIN_REQUIRED
                             || state == TelephonyManager.SIM_STATE_PUK_REQUIRED || state == TelephonyManager.SIM_STATE_NETWORK_LOCKED)
                         { android.util.Log.w("N3Safety", "slot=" + slot + " sim_state=" + state); return false; }
@@ -128,6 +128,42 @@ public final class RealReadback {
             }, 3000);
         } catch (Exception missing) { android.util.Log.e("N3Safety", "Safety GET failed; no admission", missing); return false; }
         finally { Binder.restoreCallingIdentity(identity); }
+    }
+    /**
+     * TeleService answers getSimState(slot) with the Phone's IccCard state. With no UiccProfile and
+     * UiccSlot#mStateIsUnknown set it returns a placeholder UNKNOWN, which is the steady state of a logical
+     * slot routed to an empty port (SIM 2 on an empty pSIM2 tray). The slot GET is authoritative there: an
+     * active port whose card is ABSENT has nothing to disturb, so that UNKNOWN reads as ABSENT. Every other
+     * UNKNOWN (card present, initialising, radio unavailable, GET failure) remains a veto.
+     */
+    private int effectiveSimState(int slot) {
+        int state = tm.getSimState(slot);
+        if (state != TelephonyManager.SIM_STATE_UNKNOWN) return state;
+        int card = activePortCardState(slot);
+        if (card != CARD_STATE_INFO_ABSENT) return state;
+        android.util.Log.i("N3Safety", "slot=" + slot + " sim_state=UNKNOWN active_port_card=ABSENT -> ABSENT");
+        return TelephonyManager.SIM_STATE_ABSENT;
+    }
+    /** android.telephony.UiccSlotInfo#CARD_STATE_INFO_ABSENT (SystemApi, read reflectively like read()). */
+    private static final int CARD_STATE_INFO_ABSENT = 1;
+    @SuppressWarnings("unchecked")
+    private int activePortCardState(int logicalSlot) {
+        try {
+            Object[] values = (Object[]) TelephonyManager.class.getMethod("getUiccSlotsInfo").invoke(tm);
+            if (values == null) return -1;
+            Class<?> type = Class.forName("android.telephony.UiccSlotInfo");
+            for (Object slot : values) {
+                if (slot == null) continue;
+                for (android.telephony.UiccPortInfo port : (java.util.Collection<android.telephony.UiccPortInfo>)
+                        type.getMethod("getPorts").invoke(slot)) {
+                    if (port.isActive() && port.getLogicalSlotIndex() == logicalSlot)
+                        return (Integer) type.getMethod("getCardStateInfo").invoke(slot);
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            android.util.Log.w("N3Safety", "slot GET unavailable; UNKNOWN stays a veto", unavailable);
+        }
+        return -1;
     }
     private int airplaneMode() throws Exception {
         int value = android.provider.Settings.Global.getInt(context.getContentResolver(),

@@ -1,8 +1,8 @@
 # Complete OpenEUICC patch inventory
 
 `patches/openeuicc-dada.patch` is the selected provider007 personal source diff
-against OpenEUICC `b79e03bbf42f4d69b9d9dd21cd6132bb1b9314d7`. It contains125
-text-file diffs:107 parent-tree files and18 nested LPAC files. No binary JNI,
+against OpenEUICC `b79e03bbf42f4d69b9d9dd21cd6132bb1b9314d7`. It contains126
+text-file diffs:108 parent-tree files and18 nested LPAC files. No binary JNI,
 keystore, password, build output or local SDK properties are included.
 
 The README's rebuild section explains behavior, build/signing and runtime limits.
@@ -61,7 +61,7 @@ Under `app-common/`:
 - `src/test/java/im/angry/openeuicc/ui/wizard/DownloadTaskLauncherTest.kt`
 - `src/test/java/im/angry/openeuicc/ui/wizard/DownloadWizardFlowTest.kt`
 
-## Privileged app:46 paths
+## Privileged app:47 paths
 
 Under `app/`:
 
@@ -111,6 +111,7 @@ Under `app/`:
 - `src/test/java/im/angry/openeuicc/service/EuiccSecretCodeReceiverTest.kt`
 - `src/test/java/im/angry/openeuicc/service/LpaDiagnosticsDraftTest.kt`
 - `src/test/java/im/angry/openeuicc/service/OpenEuiccServiceDownloadTest.kt`
+- `src/test/java/im/angry/openeuicc/ui/RouteChoiceSafetyTest.kt`
 
 ## JNI:17 paths
 
@@ -182,3 +183,32 @@ reference while validating v2; v3 was checked independently. Original APK/key,
 new outputs/keys, source copies and failed sanitization evidence remain private
 and retained. The script preserves the obsolete source before applying its removal;
 no cleanup, policy compilation, installation or device operation was performed.
+
+## Route-guard correction (SIM 2 routed to an empty pSIM2 tray)
+
+Symptom: `Cannot switch route while in a call, airplane mode, or unsafe SIM state`
+with `Use eSIM on SIM 2` stuck OFF, and therefore no eSIM profiles listed. Cause:
+TeleService answers `getSimState(1)` with a placeholder `UNKNOWN` while logical
+slot 1 is routed to an empty physical port (no `UiccProfile`, slot state unknown).
+The provider probe accepted only `ABSENT`/`READY`, and the owner vetoes `UNKNOWN`.
+
+Rule now shared by both layers: `UNKNOWN` counts as `ABSENT` only when the slot GET
+(`getUiccSlotsInfo`) says the card behind the active port serving that logical slot
+is `CARD_STATE_INFO_ABSENT`. Any other `UNKNOWN`, `PIN_REQUIRED`, `PUK_REQUIRED` and
+`NETWORK_LOCKED` stays a veto, so do call and airplane checks. The provider now uses
+the owner's veto set (`NOT_READY`, an eSIM port with no enabled profile, no longer
+traps the user). Each provider veto logs one `DadaRouteSafety` line with raw values;
+the owner logs `N3Safety` when it maps a placeholder `UNKNOWN`.
+
+`RouteChoiceSafety.SystemProbe` is the single production probe;
+`integration/provider-additions/smali-glue/route-safety-probe.smali` documents the
+two factory bodies for a built provider whose bridge service source is not published.
+
+| Gate | Result |
+| --- | --- |
+| Fresh pinned upstream/submodule fetch; patch `apply --check`, apply, reverse check | PASS |
+| Applied `RouteChoiceSafety.java`, `DadaRouteChoiceActivity.kt`, test equal repo sources | PASS (byte-identical) |
+| `RouteChoiceSafetyTest.kt` compile (Kotlin 2.3.20, Robolectric 4.17 classpath) | PASS |
+| Pure SIM-state rule cases executed on a JVM harness | PASS 4/4 |
+| Robolectric execution of the logging veto case | Not run (offline cache lacks `android-all`) |
+| Device: switch from the failing state (`slot1=UNKNOWN`), both layers | PASS (see `OUTCOMES.md`) |

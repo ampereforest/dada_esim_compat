@@ -2,8 +2,6 @@ package im.angry.openeuicc.ui
 
 import android.app.KeyguardManager
 import android.content.Context
-import android.provider.Settings
-import android.telephony.TelephonyManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -37,24 +35,8 @@ class DadaRouteChoiceActivity : AppCompatActivity() {
         }
         // R2 provider-ui exact native preflight GET path, incorporated into the bounded worker.
         // Veto only: no owner serialization, continuity proof, or profile-operation lease.
-        private fun safetyProbe(context: Context): RouteChoiceSafety.Probe {
-            val tm = context.getSystemService(TelephonyManager::class.java)
-            return object : RouteChoiceSafety.Probe {
-                @Suppress("DEPRECATION")
-                override fun callIdle() = tm != null && tm.callState == TelephonyManager.CALL_STATE_IDLE
-                override fun slotSafe(slot: Int): Boolean {
-                    val state = tm?.getSimState(slot) ?: return false
-                    return state == TelephonyManager.SIM_STATE_ABSENT || state == TelephonyManager.SIM_STATE_READY
-                }
-                override fun noNativeVsim(): Boolean {
-                    val type = Class.forName("android.telephony.OplusTelephonyManager")
-                    val singleton = type.getMethod("getInstance", Context::class.java).invoke(null, context)
-                    return singleton != null && type.getMethod("getVsimId").invoke(singleton) as Int != 1
-                }
-                override fun airplaneOff() = Settings.Global.getInt(context.contentResolver,
-                    Settings.Global.AIRPLANE_MODE_ON, -1) == 0
-            }
-        }
+        // Shared with DadaEsimBridgeService so both entry points apply one SIM-state rule.
+        private fun safetyProbe(context: Context): RouteChoiceSafety.Probe = RouteChoiceSafety.SystemProbe(context)
     }
     @Volatile private var resumed = false
     @Volatile private var focused = false
