@@ -152,7 +152,7 @@ class DadaEsimBridgeClient(private val appContext: Context) {
     }
 
     suspend fun listProfiles(): List<EsimProfile> = withContext(Dispatchers.IO) {
-        val list = ensureConnected().listProfiles() ?: emptyList()
+        val list = ListProfilesRetry.read(ensureConnected()) ?: emptyList()
         list.map { b ->
             EsimProfile(
                 iccid = b.getString("iccid", ""),

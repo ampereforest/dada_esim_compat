@@ -31,18 +31,30 @@ index f0938b9f57e254756c9970685b5ca3483d5c60eb..92cd79ec40a9b4faf4b35c69e38acd8d
 +            android:exported="false"
              android:targetActivity="im.angry.openeuicc.ui.wizard.DownloadWizardActivity" />
 diff --git a/app-common/src/main/java/im/angry/openeuicc/core/DefaultEuiccChannelManager.kt b/app-common/src/main/java/im/angry/openeuicc/core/DefaultEuiccChannelManager.kt
-index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460b6b011ff 100644
+index 84c1d9b..0681004 100644
 --- a/app-common/src/main/java/im/angry/openeuicc/core/DefaultEuiccChannelManager.kt
 +++ b/app-common/src/main/java/im/angry/openeuicc/core/DefaultEuiccChannelManager.kt
-@@ -23,2 +23,3 @@ import kotlinx.coroutines.withContext
+@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
  import kotlinx.coroutines.withTimeout
 +import java.util.concurrent.atomic.AtomicBoolean
  
-@@ -37,2 +38,19 @@ open class DefaultEuiccChannelManager(
+ open class DefaultEuiccChannelManager(
+     protected val appContainer: AppContainer,
+@@ -35,6 +36,29 @@ open class DefaultEuiccChannelManager(
+     private var usbChannels = mutableListOf<EuiccChannel>()
+ 
      private val lock = Mutex()
 +    // Local native-handle lifetime protection, NOT a global board-route transaction owner.
 +    private val accessLock = Mutex()
 +    private val invalidationRequested = AtomicBoolean(false)
++
++    // Set once the owning service is destroyed. Nothing can invalidate this manager after
++    // that, so an access that still reaches it must close what it opened, never cache it:
++    // a cached ISD-R channel nobody closes blocks every later ISD-R SELECT on the port.
++    @Volatile
++    private var disposed = false
 +
 +    private suspend fun <T> withChannelAccess(block: suspend () -> T): T = accessLock.withLock {
 +        closeInvalidatedChannels()
@@ -50,7 +62,7 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 +    }
 +
 +    private fun closeInvalidatedChannels() {
-+        if (!invalidationRequested.getAndSet(false)) return
++        if (!invalidationRequested.getAndSet(disposed)) return
 +        channelCache.forEach { runCatching { it.close() } }
 +        usbChannels.forEach { runCatching { it.close() } }
 +        channelCache.clear()
@@ -58,18 +70,28 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 +        euiccChannelFactory.cleanup()
 +    }
  
-@@ -89,2 +107,3 @@ open class DefaultEuiccChannelManager(
+     protected val tm by lazy {
+         appContainer.telephonyManager
+@@ -87,6 +111,7 @@ open class DefaultEuiccChannelManager(
+                         isdrAidList = res.first
+                         vendorDecider = res.second
                          seId = 0
 +                        ret.forEach { it.close() }
                          ret.clear()
-@@ -132,3 +151,5 @@ open class DefaultEuiccChannelManager(
+                         openedAids.clear()
+                         channel.close()
+@@ -130,14 +155,20 @@ open class DefaultEuiccChannelManager(
+             val existing =
+                 channelCache.filter { it.slotId == port.card.physicalSlotIndex && it.portId == port.portIndex }
              if (existing.isNotEmpty()) {
 -                if (existing.all { it.valid && it.logicalSlotId == port.logicalSlotIndex }) {
 +                if (existing.all { it.logicalSlotId == port.logicalSlotIndex &&
 +                        it.port.card.stableCardId == port.card.stableCardId &&
 +                        it.port.card.isRemovable == port.card.isRemovable && it.valid }) {
                      return existing
-@@ -138,4 +159,8 @@ open class DefaultEuiccChannelManager(
+                 } else {
+                     // If any channel shouldn't be considered valid anymore, close all existing for the same slot / port
+                     // and reopen
                      existing.forEach {
 -                        it.close()
 -                        channelCache.remove(it)
@@ -80,7 +102,11 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 +                        catch (e: Exception) { Log.w(TAG, "Discarded invalid channel: " + e.javaClass.name) }
 +                        finally { channelCache.remove(it) }
                      }
-@@ -181,11 +206,5 @@ open class DefaultEuiccChannelManager(
+                 }
+             }
+@@ -179,15 +210,9 @@ open class DefaultEuiccChannelManager(
+                 return@withContext usbChannels.find { it.seId == seId }
+             }
  
 -            for (card in uiccCards) {
 -                for (port in card.ports) {
@@ -95,7 +121,11 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 +            val port = matching.singleOrNull() ?: return@withContext null
 +            tryOpenEuiccChannel(port)?.singleOrNull { it.seId == seId }
          }
-@@ -201,9 +220,4 @@ open class DefaultEuiccChannelManager(
+ 
+     /**
+@@ -199,13 +224,8 @@ open class DefaultEuiccChannelManager(
+             return usbChannels.ifEmpty { null }
+         }
  
 -        for (card in uiccCards) {
 -            if (card.physicalSlotIndex != physicalSlotId) continue
@@ -107,19 +137,25 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 +        val card = uiccCards.singleOrNull { it.physicalSlotIndex == physicalSlotId } ?: return null
 +        return card.ports.mapNotNull { tryOpenEuiccChannel(it) }.flatten().ifEmpty { null }
      }
-@@ -223,4 +237,4 @@ open class DefaultEuiccChannelManager(
+ 
+     /**
+@@ -221,41 +241,41 @@ open class DefaultEuiccChannelManager(
+                 return@withContext usbChannels.ifEmpty { null }
+             }
  
 -            uiccCards.find { it.physicalSlotIndex == physicalSlotId }?.let { card ->
 -                card.ports.find { it.portIndex == portId }?.let { tryOpenEuiccChannel(it) }
 +            uiccCards.singleOrNull { it.physicalSlotIndex == physicalSlotId }?.let { card ->
 +                card.ports.singleOrNull { it.portIndex == portId }?.let { tryOpenEuiccChannel(it) }
              }
-@@ -229,3 +243,3 @@ open class DefaultEuiccChannelManager(
+         }
+ 
      override suspend fun findFirstAvailablePort(physicalSlotId: Int): Int =
 -        withContext(Dispatchers.IO) {
 +        withChannelAccess { withContext(Dispatchers.IO) {
              if (physicalSlotId == EuiccChannelManager.USB_CHANNEL_ID) {
-@@ -234,7 +248,7 @@ open class DefaultEuiccChannelManager(
+                 return@withContext 0
+             }
  
 -            findAllEuiccChannelsByPhysicalSlot(physicalSlotId)?.getOrNull(0)?.portId ?: -1
 -        }
@@ -130,39 +166,58 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 -        withContext(Dispatchers.IO) {
 +        withChannelAccess { withContext(Dispatchers.IO) {
              if (physicalSlotId == EuiccChannelManager.USB_CHANNEL_ID) {
-@@ -245,3 +259,3 @@ open class DefaultEuiccChannelManager(
+                 return@withContext listOf(0)
+             }
+ 
+             findAllEuiccChannelsByPhysicalSlot(physicalSlotId)?.map { it.portId }?.toSet()?.toList()
                  ?: listOf()
 -        }
 +        } }
  
-@@ -252,4 +266,4 @@ open class DefaultEuiccChannelManager(
+     override suspend fun <R> withEuiccChannel(
+         physicalSlotId: Int,
+         portId: Int,
+         seId: EuiccChannel.SecureElementId,
          fn: suspend (EuiccChannel) -> R
 -    ): R {
 -        val channel = findEuiccChannelsByPort(physicalSlotId, portId)?.find { it.seId == seId }
 +    ): R = withChannelAccess {
 +        val channel = findEuiccChannelsByPort(physicalSlotId, portId)?.singleOrNull { it.seId == seId }
              ?: throw EuiccChannelManager.EuiccChannelNotFoundException()
-@@ -257,3 +271,3 @@ open class DefaultEuiccChannelManager(
+         val wrapper = EuiccChannelWrapper(channel)
          try {
 -            return withContext(Dispatchers.IO) {
 +            withContext(Dispatchers.IO) {
                  fn(wrapper)
-@@ -269,3 +283,3 @@ open class DefaultEuiccChannelManager(
+             }
+         } finally {
+@@ -267,12 +287,12 @@ open class DefaultEuiccChannelManager(
+         logicalSlotId: Int,
+         seId: EuiccChannel.SecureElementId,
          fn: suspend (EuiccChannel) -> R
 -    ): R {
 +    ): R = withChannelAccess {
          val channel = findEuiccChannelByLogicalSlot(logicalSlotId, seId)
-@@ -274,3 +288,3 @@ open class DefaultEuiccChannelManager(
+             ?: throw EuiccChannelManager.EuiccChannelNotFoundException()
+         val wrapper = EuiccChannelWrapper(channel)
          try {
 -            return withContext(Dispatchers.IO) {
 +            withContext(Dispatchers.IO) {
                  fn(wrapper)
-@@ -282,3 +296,3 @@ open class DefaultEuiccChannelManager(
+             }
+         } finally {
+@@ -280,7 +300,7 @@ open class DefaultEuiccChannelManager(
+         }
+     }
  
 -    override suspend fun waitForReconnect(physicalSlotId: Int, portId: Int, timeoutMillis: Long) {
 +    override suspend fun waitForReconnect(physicalSlotId: Int, portId: Int, timeoutMillis: Long) = withChannelAccess {
          val numChannelsBefore = if (physicalSlotId == EuiccChannelManager.USB_CHANNEL_ID) {
-@@ -296,3 +310,7 @@ open class DefaultEuiccChannelManager(
+             usbChannels.size
+         } else {
+@@ -294,7 +314,11 @@ open class DefaultEuiccChannelManager(
+                 usbChannels.clear()
+             } else {
                  // If there is already a valid channel, we close it proactively
 -                channelCache.filter { it.slotId == physicalSlotId && it.portId == portId }.forEach { it.close() }
 +                channelCache.filter { it.slotId == physicalSlotId && it.portId == portId }.forEach {
@@ -171,12 +226,20 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 +                    finally { channelCache.remove(it) }
 +                }
              }
-@@ -308,3 +326,3 @@ open class DefaultEuiccChannelManager(
+         }
+ 
+@@ -306,7 +330,7 @@ open class DefaultEuiccChannelManager(
+                     val channels = if (physicalSlotId == EuiccChannelManager.USB_CHANNEL_ID) {
+                         // tryOpenUsbEuiccChannel() will always try to reopen the channel, even if
                          // a USB channel already exists
 -                        tryOpenUsbEuiccChannel()
 +                        tryOpenUsbChannels()
                          usbChannels
-@@ -332,14 +350,9 @@ open class DefaultEuiccChannelManager(
+                     } else {
+                         // tryOpenEuiccChannel() will automatically dispose of invalid channels
+@@ -330,18 +354,13 @@ open class DefaultEuiccChannelManager(
+     }
+ 
      override fun flowInternalEuiccPorts(): Flow<Pair<Int, Int>> = flow {
 -        uiccCards.forEach { info ->
 -            info.ports.forEach { port ->
@@ -197,7 +260,11 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 +        // Do not hold the lifetime lock across emit: collectors may acquire channel leases.
 +        ports.forEach { emit(it) }
      }.flowOn(Dispatchers.IO)
-@@ -357,5 +370,4 @@ open class DefaultEuiccChannelManager(
+ 
+     override fun flowAllOpenEuiccPorts(): Flow<Pair<Int, Int>> =
+@@ -355,13 +374,18 @@ open class DefaultEuiccChannelManager(
+         slotId: Int,
+         portId: Int
      ): Flow<EuiccChannel.SecureElementId> = flow {
 -        findEuiccChannelsByPort(slotId, portId)?.forEach {
 -            emit(it.seId)
@@ -205,7 +272,7 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 +        val ids = withChannelAccess { findEuiccChannelsByPort(slotId, portId)?.map { it.seId }.orEmpty() }
 +        ids.forEach { emit(it) }
      }
-@@ -363,3 +375,9 @@ open class DefaultEuiccChannelManager(
+ 
      override suspend fun tryOpenUsbEuiccChannel(): Pair<UsbDevice?, Boolean> =
 +        withChannelAccess { tryOpenUsbChannels() }
 +
@@ -215,12 +282,27 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 +            usbChannels.forEach { it.close() }
 +            usbChannels.clear()
              usbManager.deviceList.values.forEach { device ->
-@@ -395,3 +413,3 @@ open class DefaultEuiccChannelManager(
+                 Log.i(
+                     TAG,
+@@ -393,7 +417,7 @@ open class DefaultEuiccChannelManager(
+                     }
+                 } catch (e: Exception) {
                      // Ignored -- skip forward
 -                    e.printStackTrace()
 +                    Log.w(TAG, "USB channel unavailable")
                  }
-@@ -410,10 +428,7 @@ open class DefaultEuiccChannelManager(
+ 
+                 ccidCtx.allowDisconnect = true
+@@ -407,14 +431,17 @@ open class DefaultEuiccChannelManager(
+             return@withContext Pair(null, false)
+         }
+ 
++    /** The owning service is gone: close now (or when the current access ends) and never cache again. */
++    fun dispose() {
++        disposed = true
++        invalidate()
++    }
++
      override fun invalidate() {
 -        for (channel in channelCache) {
 -            channel.close()
@@ -235,6 +317,7 @@ index 84c1d9bcab55150f7baedd712ab9a2bb2dc731c9..b671dd7d794dd4667f496745ad4de460
 -        channelCache.clear()
 -        euiccChannelFactory.cleanup()
      }
+ }
 diff --git a/app-common/src/main/java/im/angry/openeuicc/core/EuiccChannelManager.kt b/app-common/src/main/java/im/angry/openeuicc/core/EuiccChannelManager.kt
 index 74102321bbbdedba461c2fdd7135ce7cbdbce002..2566a5e6edbc81e0f793c7b8ecd78047b0c37047 100644
 --- a/app-common/src/main/java/im/angry/openeuicc/core/EuiccChannelManager.kt
@@ -698,10 +781,14 @@ index eb77b91c8389b2cbabc13b614e1284011c8aa7c3..78f6cf2885c8fdc3c58f42bd39abdd29
 +        get() = LocalProfileOperationCoordinator
      val telephonyManager: TelephonyManager
 diff --git a/app-common/src/main/java/im/angry/openeuicc/service/EuiccChannelManagerService.kt b/app-common/src/main/java/im/angry/openeuicc/service/EuiccChannelManagerService.kt
-index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327c1868f57 100644
+index 8981e84..b4147a2 100644
 --- a/app-common/src/main/java/im/angry/openeuicc/service/EuiccChannelManagerService.kt
 +++ b/app-common/src/main/java/im/angry/openeuicc/service/EuiccChannelManagerService.kt
-@@ -16,7 +16,11 @@ import im.angry.openeuicc.core.EuiccChannel
+@@ -13,25 +13,23 @@ import androidx.lifecycle.LifecycleService
+ import androidx.lifecycle.lifecycleScope
+ import im.angry.openeuicc.common.R
+ import im.angry.openeuicc.core.EuiccChannel
++import im.angry.openeuicc.core.DefaultEuiccChannelManager
  import im.angry.openeuicc.core.EuiccChannelManager
 +import im.angry.openeuicc.core.EuiccOperationContext
 +import im.angry.openeuicc.core.ProfileOperation
@@ -714,7 +801,7 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
  import kotlinx.coroutines.TimeoutCancellationException
 -import kotlinx.coroutines.channels.BufferOverflow
  import kotlinx.coroutines.channels.Channel
-@@ -24,12 +28,5 @@ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.delay
  import kotlinx.coroutines.flow.Flow
 -import kotlinx.coroutines.flow.MutableSharedFlow
  import kotlinx.coroutines.flow.MutableStateFlow
@@ -727,23 +814,33 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 -import kotlinx.coroutines.flow.onCompletion
 -import kotlinx.coroutines.flow.onEach
  import kotlinx.coroutines.flow.takeWhile
-@@ -41,3 +38,2 @@ import kotlinx.coroutines.withContext
+ import kotlinx.coroutines.flow.transformWhile
+ import kotlinx.coroutines.isActive
+@@ -39,10 +37,13 @@ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.runBlocking
+ import kotlinx.coroutines.withContext
  import kotlinx.coroutines.withTimeout
 -import kotlinx.coroutines.withTimeoutOrNull
  import kotlinx.coroutines.yield
-@@ -45,2 +41,6 @@ import net.typeblog.lpac_jni.ProfileDownloadInput
+ import net.typeblog.lpac_jni.ProfileDownloadInput
  import net.typeblog.lpac_jni.ProfileDownloadState
 +import net.typeblog.lpac_jni.LocalProfileNotification
 +import java.util.concurrent.ConcurrentHashMap
 +import java.util.concurrent.atomic.AtomicBoolean
 +import java.util.concurrent.atomic.AtomicLong
  
-@@ -71,2 +71,4 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+ /**
+  * An Android Service wrapper for EuiccChannelManager.
+@@ -69,13 +70,25 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         private const val CHANNEL_ID = "tasks"
+         private const val FOREGROUND_ID = 1000
          private const val TASK_FAILURE_ID = 1000
 +        const val EXTRA_TASK_ID = "im.angry.openeuicc.extra.FOREGROUND_TASK_ID"
 +        private val nextTaskId = AtomicLong(System.currentTimeMillis())
  
-@@ -76,4 +78,14 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         /**
+          * Utility function to wait for a foreground task to be done, return its
+          * error if any, or null on success.
           */
 -        suspend fun Flow<ForegroundTaskState>.waitDone(): Throwable? =
 -            (this.last() as ForegroundTaskState.Done).error
@@ -760,7 +857,11 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +            UnknownTaskOutcomeException("Task stream failed without a terminal outcome")
 +        }
  
-@@ -113,11 +125,22 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         /**
+          * Apply transform to a ForegroundTaskState flow so that it completes when a Done is seen.
+@@ -111,15 +124,26 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+     sealed interface ForegroundTaskState {
+         data object Idle : ForegroundTaskState
          data class InProgress(val progress: Int, val context: Any? = null) : ForegroundTaskState
 -        data class Done(val error: Throwable?) : ForegroundTaskState
 +        data class Done(val error: Throwable?, val downloadedIccid: String? = null) : ForegroundTaskState {
@@ -790,24 +891,30 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +    @Volatile private var destroyed = false
 +    @Volatile private var activeTaskRecord: ForegroundTaskRecord? = null
  
-@@ -133,3 +156,3 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+     /**
+      * This flow is used to emit progress updates when a foreground task is running.
+@@ -131,23 +155,28 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+      * Every handle represents a subscriber to a foreground task's state updates (via stateFlow),
+      * and a way to back-communicate (via backChannel).
       *
 -     * taskID is the exact millisecond-precision timestamp when the task is launched.
 +     * taskId is a unique in-process counter seeded once per process; not a card identity.
       */
-@@ -138,3 +161,4 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+     data class ForegroundTaskHandle(
+         val taskId: Long,
          val stateFlow: Flow<ForegroundTaskState>,
 -        val backChannel: Channel<Any>
 +        val backChannel: Channel<Any>,
 +        val operationContext: EuiccOperationContext? = null,
      )
-@@ -142,4 +166,3 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+ 
      /**
 -     * Private record of an already launched foreground task. This is separate from
 -     * ForegroundTaskHandle, because we store the original SharedFlow directly.
 +     * Private replayable record of an already launched foreground task.
       * This way, we can create new ForegroundTaskHandles by applying independent
-@@ -148,4 +171,9 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+      * but identical transforms on the original flow.
+      */
      private data class ForegroundTaskRecord(
 -        val stateFlow: SharedFlow<ForegroundTaskState>,
 -        val backChannel: Channel<Any>
@@ -819,19 +926,34 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +        var operationContext: EuiccOperationContext? = null,
 +        var downloadedIccid: String? = null,
      )
-@@ -160,3 +188,3 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+ 
+     /**
+@@ -158,7 +187,7 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+      * tasks are running. Having this buffer allows the components to re-subscribe even if
+      * the task completes while they are being recreated.
       */
 -    private val foregroundTaskRecords: MutableMap<Long, ForegroundTaskRecord> = mutableMapOf()
 +    private val foregroundTaskRecords = ConcurrentHashMap<Long, ForegroundTaskRecord>()
  
-@@ -168,2 +196,6 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+     override fun onBind(intent: Intent): IBinder {
+         super.onBind(intent)
+@@ -166,17 +195,21 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+     }
+ 
      override fun onDestroy() {
 +        destroyed = true
 +        activeTaskRecord?.let {
 +            finishTask(it, UnknownTaskOutcomeException("Service lost; reobserve before any retry"))
 +        }
          super.onDestroy()
-@@ -176,5 +208,4 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         if (euiccChannelManagerDelegate.isInitialized()) {
+-            euiccChannelManager.invalidate()
++            val manager = euiccChannelManager
++            if (manager is DefaultEuiccChannelManager) manager.dispose() else manager.invalidate()
+         }
+     }
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
          return super.onStartCommand(intent, flags, startId).also {
 -            lifecycleScope.launch {
 -                foregroundStarted.emit(Unit)
@@ -839,12 +961,20 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +            val taskId = intent?.getLongExtra(EXTRA_TASK_ID, -1) ?: -1
 +            foregroundTaskRecords[taskId]?.started?.complete(Unit)
          }
-@@ -246,3 +277,3 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+     }
+ 
+@@ -244,7 +277,7 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+      */
+     fun recoverForegroundTaskSubscriber(taskId: Long): ForegroundTaskHandle? =
          foregroundTaskRecords[taskId]?.let {
 -            ForegroundTaskHandle(taskId, it.stateFlow.applyCompletionTransform(), it.backChannel)
 +            ForegroundTaskHandle(taskId, it.stateFlow.applyCompletionTransform(), it.backChannel, it.operationContext)
          }
-@@ -255,9 +286,6 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+ 
+     /**
+@@ -253,13 +286,10 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+      * updates associated with this task. The last update the returned flow will emit is
+      * always ForegroundTaskState.Done.
       *
 -     * The returned flow can only be subscribed to once even though the underlying implementation
 -     * is a SharedFlow. This is due to the need to apply transformations so that the stream
@@ -856,7 +986,11 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 -     * If a foreground task is already running, this function returns null.
 +     * Admission and foreground-start failures also return a terminal handle.
       *
-@@ -271,7 +299,12 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+      * To wait for foreground tasks to be available, use waitForForegroundTask().
+      *
+@@ -269,113 +299,68 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         title: String,
+         failureTitle: String,
          iconRes: Int,
 +        expectedContext: EuiccOperationContext? = null,
          task: suspend EuiccChannelManagerService.(Channel<Any>) -> Unit
@@ -870,12 +1004,13 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +        foregroundTaskRecords[taskID] = record
 +        val handle = ForegroundTaskHandle(taskID, record.stateFlow.applyCompletionTransform(), backChannel, expectedContext)
  
-@@ -279,3 +312,3 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         // Atomically set the state to InProgress. If this returns true, we are
          // the only task currently in progress.
 -        if (!foregroundTaskState.compareAndSet(
 +        if (destroyed || !foregroundTaskState.compareAndSet(
                  ForegroundTaskState.Idle,
-@@ -284,46 +317,39 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+                 ForegroundTaskState.InProgress(0)
+             )
          ) {
 -            return ForegroundTaskHandle(
 -                taskID,
@@ -951,7 +1086,8 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +                    if (error != null) runCatching { postForegroundTaskFailureNotification(failureTitle) }
 +                    runCatching { stopSelf() }
                  }
-@@ -332,48 +358,5 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+             }
+         }
  
 -        // This is the flow we are going to return. We allow multiple handles by
 -        // re-emitting state updates into this flow from another coroutine.
@@ -1001,7 +1137,11 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 -            for (key in foregroundTaskRecords.keys.sorted()
 +            for (key in foregroundTaskRecords.filterValues { it.completed.get() }.keys.sorted()
                  .take(foregroundTaskRecords.size - 5)) {
-@@ -386,14 +369,49 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+                 foregroundTaskRecords.remove(key)
+             }
+@@ -384,23 +369,60 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         // Before we return, and after we have set everything up,
+         // self-start with foreground permission.
          // This is going to unblock the main coroutine handling the task.
 -        startForegroundService(
 -            Intent(
@@ -1061,7 +1201,7 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +            block(context)
 +        }
      }
-@@ -401,4 +419,6 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+ 
      open suspend fun waitForForegroundTask() {
 -        foregroundTaskState.takeWhile { it != ForegroundTaskState.Idle }
 -            .collect()
@@ -1070,11 +1210,16 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +        }
 +        check(!destroyed) { "Service is unavailable" }
      }
-@@ -413,2 +433,3 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+ 
+     /**
+@@ -411,30 +433,28 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         slotId: Int, portId: Int, seId: EuiccChannel.SecureElementId,
+         input: ProfileDownloadInput,
          confirmationTimeoutMillis: Long = 60 * 1000,
 +        expectedContext: EuiccOperationContext? = null,
      ): ForegroundTaskHandle =
-@@ -417,22 +438,19 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         launchForegroundTask(
+             getString(R.string.task_profile_download),
              getString(R.string.task_profile_download_failure),
 -            R.drawable.ic_task_sim_card_download
 +            R.drawable.ic_task_sim_card_download, expectedContext
@@ -1107,22 +1252,29 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 -
 +                            downloadedIccid = state.metadata?.iccid
                              // Try to receive a signal for confirmation while blocking this thread
-@@ -444,3 +462,3 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+                             // This of course assumes we're NOT on the main thread here. We aren't,
+                             // because we don't run download on the main thread; see withEuiccChannel.
+@@ -442,23 +462,37 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+                                 try {
+                                     // We can't wait indefinitely; just time out.
                                      withTimeout(confirmationTimeoutMillis) {
 -                                        backChannel.receive() as Boolean
 +                                        backChannel.receive() as? Boolean ?: false
                                      }
-@@ -449,2 +467,4 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+                                 } catch (_: TimeoutCancellationException) {
+                                     // Default to cancelling / aborting here if we didn't receive a confirmation signal
                                      false
 +                                } catch (_: kotlinx.coroutines.channels.ClosedReceiveChannelException) {
 +                                    false
                                  } finally {
-@@ -453,3 +473,3 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+                                     // Late confirmations fail to send instead of getting lost
+                                     backChannel.close()
                                  }
 -                            }
 +                            }.also { confirmed = it }
                          }
-@@ -458,5 +478,17 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+ 
+                         true
                      }
 +                    if (!confirmed) throw ProfileDownloadDeclinedException()
 +                    try {
@@ -1141,13 +1293,18 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +                runCatching { preferenceRepository.notificationDownloadFlow.first() }.getOrDefault(false)
 +            }
              }
-@@ -469,3 +501,4 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         }
+ 
+@@ -467,18 +501,29 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         portId: Int,
+         seId: EuiccChannel.SecureElementId,
          iccid: String,
 -        name: String
 +        name: String,
 +        expectedContext: EuiccOperationContext? = null,
      ): ForegroundTaskHandle =
-@@ -474,5 +507,8 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         launchForegroundTask(
+             getString(R.string.task_profile_rename),
              getString(R.string.task_profile_rename_failure),
 -            R.drawable.ic_task_rename
 +            R.drawable.ic_task_rename, expectedContext
@@ -1158,7 +1315,8 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +            euiccChannelManager.withValidatedEuiccChannel(context) { channel ->
 +                check(channel.lpa.profiles.any { it.iccid == iccid }) { "Profile is no longer present" }
                  channel.lpa.setNickname(
-@@ -481,2 +517,9 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+                     iccid,
+                     name
                  )
 +                context.requireMatches(channel)
 +                try {
@@ -1168,13 +1326,18 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +                }
 +            }
              }
-@@ -488,3 +531,4 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         }
+ 
+@@ -486,19 +531,32 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         slotId: Int,
+         portId: Int,
          seId: EuiccChannel.SecureElementId,
 -        iccid: String
 +        iccid: String,
 +        expectedContext: EuiccOperationContext? = null,
      ): ForegroundTaskHandle =
-@@ -493,10 +537,22 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         launchForegroundTask(
+             getString(R.string.task_profile_delete),
              getString(R.string.task_profile_delete_failure),
 -            R.drawable.ic_task_delete
 +            R.drawable.ic_task_delete, expectedContext
@@ -1202,13 +1365,18 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +                runCatching { preferenceRepository.notificationDeleteFlow.first() }.getOrDefault(false)
 +            }
              }
-@@ -512,3 +568,4 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         }
+ 
+@@ -510,38 +568,32 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         seId: EuiccChannel.SecureElementId,
+         iccid: String,
          enable: Boolean, // Enable or disable the profile indicated in iccid
 -        reconnectTimeoutMillis: Long = 0 // 0 = do not wait for reconnect
 +        reconnectTimeoutMillis: Long = 0, // 0 = do not wait for reconnect
 +        expectedContext: EuiccOperationContext? = null,
      ): ForegroundTaskHandle =
-@@ -517,23 +574,14 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         launchForegroundTask(
+             getString(R.string.task_profile_switch),
              getString(R.string.task_profile_switch_failure),
 -            R.drawable.ic_task_switch
 +            R.drawable.ic_task_switch, expectedContext
@@ -1240,16 +1408,25 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +                        // No unobserved retry of a possibly partially applied command.
 +                        Pair(response, refresh)
                      }
-@@ -544,2 +592,4 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+ 
+                 if (!response) {
+                     throw RuntimeException("Could not switch profile")
+                 }
  
 +                euiccChannelManager.onProfileSwitchAccepted(context)
 +
                  if (!refreshed && slotId != EuiccChannelManager.USB_CHANNEL_ID) {
-@@ -556,2 +606,3 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+                     // We may have switched the profile, but we could not refresh. Tell the caller about this
+                     // but only if we are talking to a modem and not a USB reader
+@@ -554,33 +606,87 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+                     delay(reconnectTimeoutMillis / 10)
+ 
                      // This throws TimeoutCancellationException if timed out
 +                    try {
                      euiccChannelManager.waitForReconnect(
-@@ -561,5 +612,21 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+                         slotId,
+                         portId,
+                         reconnectTimeoutMillis / 10 * 9
                      )
 +                    } catch (t: Throwable) {
 +                        throw ProfileSwitchReadbackException(t)
@@ -1272,13 +1449,17 @@ index 8981e84e4fa48b7b810ec881d06426e45ae382fe..d9e9c7e893e617db92927d88e674f327
 +                runCatching { preferenceRepository.notificationSwitchFlow.first() }.getOrDefault(false)
 +            }
              }
-@@ -570,3 +637,4 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         }
+ 
+     fun launchMemoryReset(
+         slotId: Int,
          portId: Int,
 -        seId: EuiccChannel.SecureElementId
 +        seId: EuiccChannel.SecureElementId,
 +        expectedContext: EuiccOperationContext? = null,
      ): ForegroundTaskHandle =
-@@ -575,12 +643,48 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+         launchForegroundTask(
+             getString(R.string.task_euicc_memory_reset),
              getString(R.string.task_euicc_memory_reset_failure),
 -            R.drawable.ic_euicc_memory_reset
 +            R.drawable.ic_euicc_memory_reset, expectedContext
