@@ -219,3 +219,34 @@ python3 -B scripts/source_guard.py --index
 Use an external private deny list for your serial/carrier/profile/activation/secret
 values and review the index manually. Never stage raw audit/log inventories.
 No broad license grant is asserted over interoperability patch contexts; see NOTICE.
+
+## 9. TeleService per-slot SIM lookup (Dual eSIM in Mobile network and QS)
+
+ColorOS TeleService draws `Settings → Mobile network` (SIM cards, default SIM rows) and the
+Quick Settings `Mobile data` long-press SIM list from one per-slot lookup,
+`com.android.simsettings.platformadaptor.d.b(int slot, List<SubscriptionInfo>)`.
+Stock code matches the logical slot only when the device declares
+`android.hardware.telephony.euicc.mep` and the live slot map equals ColorOS's own MEP
+layout; otherwise it takes the `UiccCardInfo` whose **physical** slot index equals the
+slot and returns the first subscription whose ICCID is on any active port of that card.
+dada keeps the MEP feature undeclared (declaring it arms ColorOS `switchSlots` flows that
+would race the n3 router). With both eUICC ports active (`[0:1:0, 1:1:1]`) the physical
+lookup put "No eSIM" on SIM 1, the SIM 1 profile on SIM 2, and a stale default-data label.
+
+`patches/teleservice-mep-card-lookup.patch` replaces the body of `d.b()` with a call to
+`DadaSlotLookup.find(slot, subs, cardInfos)` (source:
+`integration/teleservice/com/android/simsettings/utils/DadaSlotLookup.java`) and keeps the
+stock `findRecordBySlotId` log line:
+
+1. the active subscription whose `getSimSlotIndex()` equals the logical slot;
+2. otherwise the subscription whose ICCID (trailing `F` padding ignored, as in stock) sits on
+   the port whose `getLogicalSlotIndex()` equals the slot. This keeps a physical SIM whose
+   UICC applications are disabled (inactive, `simSlotIndex -1`, still on its port) on its
+   card as `Disabled`, so it can be re-enabled from the same screen.
+
+A version that only used step 1 hid the disabled physical SIM (`No SIM card`, not tappable);
+step 2 exists for that case. Build the helper with `javac --release 8` against signature
+stubs of `SubscriptionInfo`, `UiccCardInfo` and `UiccPortInfo`, `d8 --min-api 35`, then
+`baksmali`; the patch already carries the resulting smali. Only `classes.dex` changes; the
+APK keeps every other entry byte-identical and is re-signed with the shared platform-compat
+signer covered by `patches/services-platform-signer-compat.patch`.
