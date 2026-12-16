@@ -14,7 +14,11 @@ object N3ProfileCoordinator : ProfileOperationCoordinator {
     private val mutex = Mutex()
     override suspend fun <T> withProfileOperation(context: EuiccOperationContext,
         operation: ProfileOperation, block: suspend () -> T): T = mutex.withLock {
-        require(context.physicalSlotId == 1 && context.portId == 1 && context.logicalSlotId == 1)
+        val validPort = (context.portId == 1 && context.logicalSlotId == 1) ||
+            (context.portId == 0 && context.logicalSlotId == 0)
+        require(context.physicalSlotId == 1 && validPort) {
+            "Unsupported eUICC operation slot/port: phys=${context.physicalSlotId} port=${context.portId} logical=${context.logicalSlotId}"
+        }
         check(operation != ProfileOperation.Delete && operation != ProfileOperation.Reset) {
             "Profile deletion and reset are disabled in this integration"
         }

@@ -31,7 +31,9 @@ public final class EngineeringSelection {
             Model.FullMap before = owner.map();
             original = before;
             if (!before.toString().equals(request.baseline)) { result.status = "STALE_MAP_RECONFIRM_REQUIRED"; return result; }
-            Model.FullMap destination = Model.FullMap.forChoice(request.destination == 1 ? Model.Choice.ESIM : Model.Choice.PHYSICAL_SIM_2);
+            Model.Choice targetChoice = request.destination == 2 ? Model.Choice.DUAL_ESIM
+                    : request.destination == 1 ? Model.Choice.ESIM : Model.Choice.PHYSICAL_SIM_2;
+            Model.FullMap destination = Model.FullMap.forChoice(targetChoice);
             if (owner.pending()) { result.status = "DURABLE_PENDING_REQUIRES_RECONCILIATION"; return result; }
             if (!owner.authorized() || !owner.safe()) { result.status = "CONSENT_REVOKED_OR_CALL_SIM_UNSAFE"; return result; }
             if (before.equals(destination) && owner.verify(request.destination)) {
@@ -46,32 +48,51 @@ public final class EngineeringSelection {
             if (!owner.authorized() || !owner.safe() || !owner.map().equals(before)) {
                 result.status = "REVOKED_OR_CHANGED_DURABLE_PENDING"; return result;
             }
-            Submission modem = owner.modem(request.destination);
-            result.modemAck = modem.name(); result.admitted = modem != Submission.NOT_STARTED;
-            if (modem != Submission.ACCEPTED) {
-                owner.persist(modem == Submission.NOT_STARTED ? "FAILED" : "AMBIGUOUS", request.destination, token);
-                result.status = modem == Submission.NOT_STARTED ? "FAILED_NOT_STARTED" : "PENDING_MODEM_NOT_PROVEN_COMPLETE"; return result;
-            }
-            owner.persist("SUBMITTED", request.destination, token);
-            // SIM state can transiently become UNKNOWN after the modem switches. Finish the
-            // already-authorized transaction; losing foreground does not cancel hardware work.
-            Model.FullMap afterModem;
-            try { afterModem = owner.mapAfterModem(); }
-            catch (Exception transientMap) {
-                owner.persist("READBACK_PENDING", request.destination, token);
-                result.readback = true;
-                if (owner.verify(request.destination)) {
-                    owner.persist("COMMITTED", request.destination, token);
-                    result.status = "COMMITTED"; result.mapAck = "MATCH_NO_WRITE";
-                } else result.status = "PENDING_ROUTE_READBACK";
-                return result;
-            }
-            if (afterModem.equals(destination)) result.mapAck = "MATCH_NO_WRITE";
-            else {
-                if (!afterModem.equals(before)) {
-                    result.status = "CHANGED_BEFORE_MAP_PENDING"; return result;
-                }
+            boolean sameHardwareEuicc = before.choice != Model.Choice.PHYSICAL_SIM_2
+                    && targetChoice != Model.Choice.PHYSICAL_SIM_2;
+            if (sameHardwareEuicc) {
+                // Single-eSIM <-> Dual-eSIM keeps physical slot 1 muxed to eUICC; only update slot mapping.
+                result.modemAck = "SKIPPED_SAME_HARDWARE";
+                result.admitted = true;
+                owner.persist("SUBMITTED", request.destination, token);
                 result.mapAck = owner.submitMap(destination).name();
+            } else {
+                Model.FullMap preModem = before;
+                if (before.choice == Model.Choice.DUAL_ESIM && targetChoice == Model.Choice.PHYSICAL_SIM_2) {
+                    // Detach eUICC port 0 back to physical SIM 1 before hardware-muxing slot 1 off eUICC.
+                    Model.FullMap singleEsim = Model.FullMap.forChoice(Model.Choice.ESIM);
+                    Submission detach = owner.submitMap(singleEsim);
+                    if (detach == Submission.ACCEPTED && owner.verify(1)) {
+                        preModem = singleEsim;
+                    }
+                }
+                Submission modem = owner.modem(request.destination);
+                result.modemAck = modem.name(); result.admitted = modem != Submission.NOT_STARTED;
+                if (modem != Submission.ACCEPTED) {
+                    owner.persist(modem == Submission.NOT_STARTED ? "FAILED" : "AMBIGUOUS", request.destination, token);
+                    result.status = modem == Submission.NOT_STARTED ? "FAILED_NOT_STARTED" : "PENDING_MODEM_NOT_PROVEN_COMPLETE"; return result;
+                }
+                owner.persist("SUBMITTED", request.destination, token);
+                // SIM state can transiently become UNKNOWN after the modem switches. Finish the
+                // already-authorized transaction; losing foreground does not cancel hardware work.
+                Model.FullMap afterModem;
+                try { afterModem = owner.mapAfterModem(); }
+                catch (Exception transientMap) {
+                    owner.persist("READBACK_PENDING", request.destination, token);
+                    result.readback = true;
+                    if (owner.verify(request.destination)) {
+                        owner.persist("COMMITTED", request.destination, token);
+                        result.status = "COMMITTED"; result.mapAck = "MATCH_NO_WRITE";
+                    } else result.status = "PENDING_ROUTE_READBACK";
+                    return result;
+                }
+                if (afterModem.equals(destination)) result.mapAck = "MATCH_NO_WRITE";
+                else {
+                    if (!afterModem.equals(preModem) && !afterModem.equals(before)) {
+                        result.status = "CHANGED_BEFORE_MAP_PENDING"; return result;
+                    }
+                    result.mapAck = owner.submitMap(destination).name();
+                }
             }
             owner.persist("READBACK_PENDING", request.destination, token);
             result.readback = true;

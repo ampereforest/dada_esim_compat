@@ -19,6 +19,10 @@ data class RouteState(
     val ownerAvailable: Boolean,
     val mode: String,
     val isEsim: Boolean,
+    val isDualEsim: Boolean = false,
+    val routeMode: Int = -1,
+    val slot0IsEsim: Boolean = false,
+    val slot1IsEsim: Boolean = false,
     val eid: String,
     val durablePending: Boolean,
     val lpaBusy: Boolean,
@@ -39,6 +43,7 @@ data class EsimProfile(
     val providerName: String,
     val displayName: String,
     val enabled: Boolean,
+    val activeSlot: Int = if (enabled) 1 else -1,
     val isdpAid: String,
     val eid: String,
 )
@@ -50,6 +55,7 @@ data class BridgeOpResult(
     val durablePending: Boolean = false,
     val confirmationCodeRequired: Boolean = false,
     val iccid: String = "",
+    val activeSlot: Int = -1,
 )
 
 class DadaEsimBridgeClient(private val appContext: Context) {
@@ -127,6 +133,10 @@ class DadaEsimBridgeClient(private val appContext: Context) {
             ownerAvailable = b.getBoolean("owner_available", false),
             mode = b.getString("mode", "UNKNOWN"),
             isEsim = b.getBoolean("is_esim", false),
+            isDualEsim = b.getBoolean("is_dual_esim", false),
+            routeMode = b.getInt("route_mode", -1),
+            slot0IsEsim = b.getBoolean("slot0_is_esim", false),
+            slot1IsEsim = b.getBoolean("slot1_is_esim", false),
             eid = b.getString("eid", ""),
             durablePending = b.getBoolean("durable_pending", false),
             lpaBusy = b.getBoolean("lpa_busy", false),
@@ -154,24 +164,37 @@ class DadaEsimBridgeClient(private val appContext: Context) {
     suspend fun listProfiles(): List<EsimProfile> = withContext(Dispatchers.IO) {
         val list = ListProfilesRetry.read(ensureConnected()) ?: emptyList()
         list.map { b ->
+            val enabled = b.getBoolean("enabled", false)
+            val defaultSlot = if (enabled) 1 else -1
             EsimProfile(
                 iccid = b.getString("iccid", ""),
                 name = b.getString("name", ""),
                 nickname = b.getString("nickname", ""),
                 providerName = b.getString("provider_name", ""),
                 displayName = b.getString("display_name", ""),
-                enabled = b.getBoolean("enabled", false),
+                enabled = enabled,
+                activeSlot = b.getInt("active_slot", defaultSlot),
                 isdpAid = b.getString("isdp_aid", ""),
                 eid = b.getString("eid", ""),
             )
         }
     }
 
-    suspend fun setProfileEnabled(iccid: String, enabled: Boolean): BridgeOpResult = withContext(Dispatchers.IO) {
-        val b = ensureConnected().setProfileEnabled(iccid, enabled)
+    suspend fun setProfileEnabled(iccid: String, enabled: Boolean): BridgeOpResult =
+        setProfileEnabledOnSlot(iccid, enabled, -1)
+
+    suspend fun setProfileEnabledOnSlot(
+        iccid: String,
+        enabled: Boolean,
+        targetLogicalSlot: Int,
+    ): BridgeOpResult = withContext(Dispatchers.IO) {
+        val b = ensureConnected().setProfileEnabledOnSlot(iccid, enabled, targetLogicalSlot)
         BridgeOpResult(
             ok = b.getBoolean("ok", false),
+            status = b.getString("status", ""),
             error = b.getString("error"),
+            durablePending = b.getBoolean("durable_pending", false),
+            activeSlot = b.getInt("active_slot", -1),
         )
     }
 

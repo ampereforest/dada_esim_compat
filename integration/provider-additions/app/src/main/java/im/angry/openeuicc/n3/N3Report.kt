@@ -32,12 +32,12 @@ internal object N3Report {
         }
         for (key in listOf("modem_ack", "map_ack")) {
             val value = bundle.get(key) as? String
-            if (value in setOf("NOT_STARTED", "ACCEPTED", "AMBIGUOUS", "MATCH_NO_WRITE")) out.put(key, value)
+            if (value in setOf("NOT_STARTED", "ACCEPTED", "AMBIGUOUS", "MATCH_NO_WRITE", "SKIPPED_SAME_HARDWARE")) out.put(key, value)
         }
         enumField(bundle, out, "framework_map_status", setOf("COMPLETE_SUPPORTED", "UNAVAILABLE_OR_UNSUPPORTED"))
         val map = bundle.get("framework_complete_map") as? String
-        // FullMap.Row is port:physical:logical; only the two supported complete maps leave here.
-        if (map in setOf("[0:0:0, 0:1:1]", "[0:0:0, 1:1:1]")) out.put("framework_complete_map", map)
+        // FullMap.Row is port:physical:logical; only supported complete maps leave here.
+        if (map in setOf("[0:0:0, 0:1:1]", "[0:0:0, 1:1:1]", "[0:1:0, 1:1:1]")) out.put("framework_complete_map", map)
         enumField(bundle, out, "framework_card_status", setOf("REPORTED", "UNAVAILABLE", "NO_REPORTED_CARDS_NOT_PROVEN_ABSENCE"))
         val ports = bundle.get("framework_card_ports") as? ArrayList<*>
         val row = Regex("physical=[01],port=[01],logical=(-1|[01]),active=(true|false),euicc=(true|false)")

@@ -19,6 +19,7 @@ data class EsimUiState(
     val loadingInitial: Boolean = true,
     val routeState: RouteState? = null,
     val profiles: List<EsimProfile> = emptyList(),
+    val slotPickerProfile: EsimProfile? = null,
     val busyTitle: String? = null,
     val busySubtitle: String? = null,
     val switchingRoute: Boolean = false,
@@ -41,7 +42,12 @@ class EsimViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(bannerMessage = null) }
     }
 
+    fun dismissSlotPicker() {
+        _state.update { it.copy(slotPickerProfile = null) }
+    }
+
     fun refresh(showLoading: Boolean = false) {
+        if (_state.value.busyTitle != null || _state.value.switchingRoute) return
         viewModelScope.launch {
             if (showLoading) _state.update { it.copy(loadingInitial = true) }
             try {
@@ -73,12 +79,18 @@ class EsimViewModel(application: Application) : AndroidViewModel(application) {
     fun switchRoute(toEsim: Boolean) {
         if (_state.value.switchingRoute || _state.value.busyTitle != null) return
         viewModelScope.launch {
+            val wasDual = _state.value.routeState?.isDualEsim == true
             val targetLabel = if (toEsim) "eSIM (Embedded SIM)" else "Physical SIM 2"
             _state.update {
                 it.copy(
                     switchingRoute = true,
-                    busyTitle = "Switching SIM 2 to $targetLabel",
-                    busySubtitle = "Executing atomic hardware route switch & 3x verification…",
+                    slotPickerProfile = null,
+                    busyTitle = if (!toEsim && wasDual) "Turning off Dual eSIM" else "Switching SIM 2 to $targetLabel",
+                    busySubtitle = if (!toEsim && wasDual) {
+                        "Disabling active eSIM profiles & restoring physical SIM routing…"
+                    } else {
+                        "Executing atomic hardware route switch & 3x verification…"
+                    },
                     bannerMessage = null,
                 )
             }
@@ -133,20 +145,65 @@ class EsimViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setProfileEnabled(profile: EsimProfile, enable: Boolean) {
         if (_state.value.busyTitle != null) return
+        if (enable && !profile.enabled) {
+            val activeProfiles = _state.value.profiles.filter { it.enabled }
+            // Rule 3: 2 eSIMs already active -> open COUI 17 slot-picker popup.
+            if (activeProfiles.size >= 2) {
+                _state.update { it.copy(slotPickerProfile = profile, bannerMessage = null) }
+                return
+            }
+            // Rule 1: 1st profile -> SIM 2 (slot 1); Rule 2: 2nd profile -> SIM 1 (slot 0).
+            val sim2Occupied = activeProfiles.any { it.activeSlot == 1 }
+            val targetSlot = if (!sim2Occupied) 1 else 0
+            setProfileEnabledOnSlot(profile, enable = true, targetLogicalSlot = targetSlot)
+            return
+        }
+        setProfileEnabledOnSlot(profile, enable = enable, targetLogicalSlot = -1)
+    }
+
+    fun setProfileEnabledOnSlot(profile: EsimProfile, enable: Boolean, targetLogicalSlot: Int) {
+        if (_state.value.busyTitle != null) return
         val name = profile.displayName.ifEmpty { profile.iccid }
+        val slotLabel = when (targetLogicalSlot) {
+            0 -> "SIM 1"
+            1 -> "SIM 2"
+            else -> null
+        }
         viewModelScope.launch {
             _state.update {
                 it.copy(
+                    slotPickerProfile = null,
                     switchingProfileIccid = profile.iccid,
-                    busyTitle = if (enable) "Activating $name" else "Disabling $name",
-                    busySubtitle = "Updating eUICC & waiting up to ~20s for network registration…",
+                    busyTitle = when {
+                        enable && slotLabel != null -> "Activating $name on $slotLabel"
+                        enable -> "Activating $name"
+                        else -> "Disabling $name"
+                    },
+                    busySubtitle = when {
+                        enable && targetLogicalSlot == 0 ->
+                            "Routing SIM 1 to Dual eSIM & waiting for network registration…"
+                        enable ->
+                            "Updating eUICC & waiting for network registration…"
+                        else ->
+                            "Disabling eSIM profile & updating slot routing…"
+                    },
                     bannerMessage = null,
                 )
             }
             try {
-                val res = bridge.setProfileEnabled(profile.iccid, enable)
+                val res = bridge.setProfileEnabledOnSlot(profile.iccid, enable, targetLogicalSlot)
+                delay(400)
                 val route = runCatching { bridge.getRouteState() }.getOrNull()
-                val profiles = runCatching { bridge.listProfiles() }.getOrDefault(_state.value.profiles)
+                val profiles = if (route?.isEsim != false) {
+                    runCatching { bridge.listProfiles() }.getOrDefault(_state.value.profiles)
+                } else {
+                    emptyList()
+                }
+                val finalSlotLabel = when (res.activeSlot) {
+                    0 -> "SIM 1"
+                    1 -> "SIM 2"
+                    else -> slotLabel
+                }
                 _state.update {
                     it.copy(
                         switchingProfileIccid = null,
@@ -155,7 +212,11 @@ class EsimViewModel(application: Application) : AndroidViewModel(application) {
                         routeState = route ?: it.routeState,
                         profiles = profiles,
                         bannerMessage = if (res.ok) {
-                            if (enable) "$name activated" else "$name disabled"
+                            when {
+                                enable && finalSlotLabel != null -> "$name active on $finalSlotLabel"
+                                enable -> "$name activated"
+                                else -> "$name disabled"
+                            }
                         } else {
                             res.error ?: "Failed to update profile"
                         },

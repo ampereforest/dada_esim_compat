@@ -22,19 +22,27 @@ internal class ProfileSwitchRecovery(
     private val sm: SubscriptionManager,
 ) {
     private fun activeTarget(operation: EuiccOperationContext): TelephonyManager? {
-        if (operation.physicalSlotId != 1 || operation.portId != 1 ||
-            operation.logicalSlotId != 1 || operation.cardId == null) return null
+        val validPort = (operation.portId == 1 && operation.logicalSlotId == 1) ||
+            (operation.portId == 0 && operation.logicalSlotId == 0)
+        if (operation.physicalSlotId != 1 || !validPort || operation.cardId == null) return null
+        val targetPort = operation.portId
+        val targetLogical = operation.logicalSlotId
         val map = tm.simSlotMapping
-        if (map.size != 2 || map.count { it.logicalSlotIndex == 0 &&
-                it.physicalSlotIndex == 0 && it.portIndex == 0 } != 1 ||
-            map.count { it.logicalSlotIndex == 1 && it.physicalSlotIndex == 1 &&
-                it.portIndex == 1 } != 1) return null
+        val isSingleEsim = map.size == 2 &&
+            map.count { it.logicalSlotIndex == 0 && it.physicalSlotIndex == 0 && it.portIndex == 0 } == 1 &&
+            map.count { it.logicalSlotIndex == 1 && it.physicalSlotIndex == 1 && it.portIndex == 1 } == 1
+        val isDualEsim = map.size == 2 &&
+            map.count { it.logicalSlotIndex == 0 && it.physicalSlotIndex == 1 && it.portIndex == 0 } == 1 &&
+            map.count { it.logicalSlotIndex == 1 && it.physicalSlotIndex == 1 && it.portIndex == 1 } == 1
+        if (targetPort == 0 && !isDualEsim) return null
+        if (targetPort == 1 && !isSingleEsim && !isDualEsim) return null
         val card = tm.uiccCardsInfo.singleOrNull { it.cardId == operation.cardId } ?: return null
         if (!card.isEuicc || card.physicalSlotIndex != 1) return null
-        val port = card.ports.singleOrNull { it.isActive } ?: return null
-        if (port.logicalSlotIndex != 1 || port.portIndex != 1) return null
+        val port = card.ports.singleOrNull {
+            it.isActive && it.portIndex == targetPort && it.logicalSlotIndex == targetLogical
+        } ?: return null
         val sub = sm.activeSubscriptionInfoList?.singleOrNull {
-            it.simSlotIndex == 1 && it.cardId == operation.cardId && it.portIndex == 1
+            it.simSlotIndex == targetLogical && it.cardId == operation.cardId && it.portIndex == port.portIndex
         } ?: return null
         if (!SubscriptionManager.isValidSubscriptionId(sub.subscriptionId)) return null
         return tm.createForSubscriptionId(sub.subscriptionId)

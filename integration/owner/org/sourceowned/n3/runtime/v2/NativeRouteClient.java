@@ -26,8 +26,9 @@ public final class NativeRouteClient {
         return age < 0 || age >= 1_000_000_000L;
     }
     private DadaBoardAdapter.Submission submitInternal(int destination, long start) {
-        if (destination != 0 && destination != 1 || Process.myUid() != 1000)
+        if (destination < 0 || destination > 2 || Process.myUid() != 1000)
             return DadaBoardAdapter.Submission.NOT_STARTED;
+        int wireDestination = destination == 0 ? 0 : 1;
         boolean sent = false;
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -45,7 +46,7 @@ public final class NativeRouteClient {
                 if (admissionExpired(start)) return DadaBoardAdapter.Submission.NOT_STARTED;
                 DataOutputStream out = new DataOutputStream(socket.getOutputStream());
                 sent = true;
-                out.writeInt(0x4e335232); out.writeInt(destination); out.flush();
+                out.writeInt(0x4e335232); out.writeInt(wireDestination); out.flush();
                 int status = new DataInputStream(socket.getInputStream()).readInt();
                 return status == 1 ? DadaBoardAdapter.Submission.ACCEPTED
                         : status == 0 ? DadaBoardAdapter.Submission.NOT_STARTED : DadaBoardAdapter.Submission.AMBIGUOUS;

@@ -23,6 +23,7 @@ public final class RoutingOwnerClient {
     }
     public Bundle status() throws RemoteException { return call(Protocol.GET_STATUS, -1); }
     public Bundle select(boolean esim) throws RemoteException { return call(Protocol.SELECT, esim ? Protocol.ESIM : Protocol.PSIM2); }
+    public Bundle selectDestination(int destination) throws RemoteException { return call(Protocol.SELECT, destination); }
     public Bundle beginLpa(IBinder lifetime) throws RemoteException { return lease(Protocol.BEGIN_LPA, lifetime, null); }
     public Bundle endLpa(String token) throws RemoteException { return lease(6, null, token); }
     private Bundle lease(int code, IBinder lifetime, String token) throws RemoteException {

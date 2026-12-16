@@ -13,7 +13,7 @@ import java.util.Set;
 public final class Model {
     private Model() { }
 
-    public enum Choice { PHYSICAL_SIM_2, ESIM }
+    public enum Choice { PHYSICAL_SIM_2, ESIM, DUAL_ESIM }
 
     /** This is the Android hidden type namespace, never an OEM or wire value. */
     public enum SimType {
@@ -25,7 +25,7 @@ public final class Model {
             throw new IllegalArgumentException("unsupported Android type namespace value");
         }
         public static SimType forChoice(Choice choice) {
-            return choice == Choice.ESIM ? EUICC : PHYSICAL;
+            return choice == Choice.PHYSICAL_SIM_2 ? PHYSICAL : EUICC;
         }
     }
 
@@ -138,17 +138,25 @@ public final class Model {
                     return Integer.compare(left.logicalSlot, right.logicalSlot);
                 }
             });
-            if (!copy.get(0).equals(new Row(0, 0, 0))) {
-                throw new IllegalArgumentException("logical0 must remain 0:0:0");
+            Row r0 = copy.get(0);
+            Row r1 = copy.get(1);
+            if (r0.equals(new Row(0, 0, 0)) && r1.equals(new Row(0, 1, 1))) {
+                choice = Choice.PHYSICAL_SIM_2;
+            } else if (r0.equals(new Row(0, 0, 0)) && r1.equals(new Row(1, 1, 1))) {
+                choice = Choice.ESIM;
+            } else if (r0.equals(new Row(0, 1, 0)) && r1.equals(new Row(1, 1, 1))) {
+                choice = Choice.DUAL_ESIM;
+            } else {
+                throw new IllegalArgumentException("unsupported slot mapping");
             }
-            if (copy.get(1).equals(new Row(0, 1, 1))) choice = Choice.PHYSICAL_SIM_2;
-            else if (copy.get(1).equals(new Row(1, 1, 1))) choice = Choice.ESIM;
-            else throw new IllegalArgumentException("unsupported logical1 mapping");
             rows = Collections.unmodifiableList(copy);
         }
         public static FullMap of(List<Row> input) { return new FullMap(input); }
         public static FullMap forChoice(Choice choice) {
             Objects.requireNonNull(choice, "choice");
+            if (choice == Choice.DUAL_ESIM) {
+                return of(Arrays.asList(new Row(0, 1, 0), new Row(1, 1, 1)));
+            }
             return of(Arrays.asList(new Row(0, 0, 0), new Row(choice == Choice.ESIM ? 1 : 0, 1, 1)));
         }
         public List<Row> rows() { return rows; }
@@ -237,10 +245,11 @@ public final class Model {
             if (presence != Presence.PRESENT && card != null) throw new IllegalArgumentException("no absent-card digest");
         }
         public boolean validFor(Choice choice, Generation current) {
+            boolean isEuicc = choice != Choice.PHYSICAL_SIM_2;
             if (!established || !generation.equals(current) || physicalSlot != 1
-                || port != (choice == Choice.ESIM ? 1 : 0) || presence == Presence.UNKNOWN) return false;
+                || port != (isEuicc ? 1 : 0) || presence == Presence.UNKNOWN) return false;
             if (presence == Presence.ABSENT) return card == null;
-            return card != null && kind == (choice == Choice.ESIM ? CardKind.EUICC : CardKind.PHYSICAL);
+            return card != null && kind == (isEuicc ? CardKind.EUICC : CardKind.PHYSICAL);
         }
         public boolean establishes(CardPortContext context) {
             return validFor(context.choice(), context.generation) && presence == context.expectedPresence
@@ -425,8 +434,9 @@ public final class Model {
             if (choice == null || !completeRouting() || route != choice || mapping.map.choice != choice
                 || type != SimType.forChoice(choice) || !destinationCard.validFor(choice, generation)
                 || !enabledProfile.validIn(generation)) return false;
-            if (choice == Choice.ESIM && enabledProfile.status == ProfileStatus.FAILED) return false;
-            return choice != Choice.ESIM || !enabledProfile.accessible()
+            boolean isEuicc = choice != Choice.PHYSICAL_SIM_2;
+            if (isEuicc && enabledProfile.status == ProfileStatus.FAILED) return false;
+            return !isEuicc || !enabledProfile.accessible()
                 || (destinationCard.presence == Presence.PRESENT
                     && Objects.equals(destinationCard.card, enabledProfile.euiccCard));
         }

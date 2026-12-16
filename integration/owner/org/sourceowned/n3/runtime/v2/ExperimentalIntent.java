@@ -17,7 +17,7 @@ public final class ExperimentalIntent implements AutoCloseable {
             if (bytes != null) {
                 String[] fields = new String(bytes, StandardCharsets.UTF_8).split("\n");
                 if (fields.length != 4 || !fields[0].equals("N3-ENGINEERING-INTENT-V2")
-                        || !fields[2].matches("[01]") || !fields[3].matches("[0-9a-f]{64}"))
+                        || !fields[2].matches("[012]") || !fields[3].matches("[0-9a-f]{64}"))
                     throw new IOException("invalid journal");
                 activeDestination = Integer.parseInt(fields[2]); activeToken = fields[3];
                 blocked = !fields[1].equals("COMMITTED") && !fields[1].equals("FAILED");
@@ -45,7 +45,7 @@ public final class ExperimentalIntent implements AutoCloseable {
     public synchronized void persist(String phase, int destination, String token) throws IOException {
         if (poisoned) throw new IOException("intent unknown");
         if (!phase.matches("PREPARED|SUBMITTED|READBACK_PENDING|AMBIGUOUS|COMMITTED|FAILED")) throw new IOException("phase");
-        if (destination != 0 && destination != 1 || !token.matches("[0-9a-f]{64}")) throw new IOException("intent fields");
+        if (destination < 0 || destination > 2 || !token.matches("[0-9a-f]{64}")) throw new IOException("intent fields");
         if (phase.equals("PREPARED")) {
             if (blocked) throw new IOException("pending intent preserved");
             activeToken = token; activeDestination = destination;

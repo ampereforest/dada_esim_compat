@@ -77,19 +77,35 @@ public final class RealReadback {
     }
     public boolean routeMatches(int destination) throws Exception {
         return calls.get(() -> {
-            Model.FullMap expected = Model.FullMap.forChoice(destination == 1 ? Model.Choice.ESIM : Model.Choice.PHYSICAL_SIM_2);
+            Model.Choice target = destination == 2 ? Model.Choice.DUAL_ESIM
+                    : destination == 1 ? Model.Choice.ESIM : Model.Choice.PHYSICAL_SIM_2;
+            Model.FullMap expected = Model.FullMap.forChoice(target);
             if (!mapping.read().equals(expected)) return false;
-            boolean found = false;
+            boolean foundLogical1 = false;
+            boolean foundLogical0Euicc = false;
+            boolean expectEuicc = destination != 0;
+            int expectedPort1 = expectEuicc ? 1 : 0;
             for (android.telephony.UiccCardInfo card : tm.getUiccCardsInfo()) {
                 for (android.telephony.UiccPortInfo port : card.getPorts()) {
-                    if (port.isActive() && port.getLogicalSlotIndex() == 1) {
-                        if (found || card.getPhysicalSlotIndex() != 1 || port.getPortIndex() != destination
-                                || card.isEuicc() != (destination == 1)) return false;
-                        found = true;
+                    if (!port.isActive()) continue;
+                    if (port.getLogicalSlotIndex() == 1) {
+                        if (foundLogical1 || card.getPhysicalSlotIndex() != 1 || port.getPortIndex() != expectedPort1
+                                || card.isEuicc() != expectEuicc) return false;
+                        foundLogical1 = true;
+                    } else if (port.getLogicalSlotIndex() == 0) {
+                        if (destination == 2) {
+                            if (foundLogical0Euicc || card.getPhysicalSlotIndex() != 1
+                                    || port.getPortIndex() != 0 || !card.isEuicc()) return false;
+                            foundLogical0Euicc = true;
+                        } else if (card.getPhysicalSlotIndex() == 1) {
+                            return false;
+                        }
                     }
                 }
             }
-            return found && mapping.read().equals(expected);
+            if (!foundLogical1) return false;
+            if (destination == 2 && !foundLogical0Euicc) return false;
+            return mapping.read().equals(expected);
         }, 3000);
     }
     public boolean awaitRoute(int destination) {

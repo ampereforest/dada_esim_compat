@@ -105,8 +105,9 @@ public final class DadaFrameworkBridge {
         boolean logical0 = false, logical1 = false;
         for (UiccSlotMapping slot : map) {
             if (slot == null) { return false; }
-            if (slot.getLogicalSlotIndex() == 0 && slot.getPhysicalSlotIndex() == 0
-                    && slot.getPortIndex() == 0 && !logical0) { logical0 = true; }
+            if (slot.getLogicalSlotIndex() == 0 && slot.getPortIndex() == 0
+                    && (slot.getPhysicalSlotIndex() == 0 || slot.getPhysicalSlotIndex() == 1)
+                    && !logical0) { logical0 = true; }
             else if (slot.getLogicalSlotIndex() == 1 && slot.getPhysicalSlotIndex() == 1
                     && slot.getPortIndex() == 1 && !logical1) { logical1 = true; }
             else { return false; }
@@ -124,15 +125,21 @@ public final class DadaFrameworkBridge {
                 target = true;
                 Collection<UiccPortInfo> ports = card.getPorts();
                 if (ports == null) { return false; }
-                boolean active = false;
+                boolean activePort1 = false;
+                boolean activePort0 = false;
                 for (UiccPortInfo port : ports) {
                     if (port == null) { return false; }
                     if (port.isActive()) {
-                        if (active || port.getPortIndex() != 1 || port.getLogicalSlotIndex() != 1) { return false; }
-                        active = true;
+                        if (port.getPortIndex() == 1 && port.getLogicalSlotIndex() == 1 && !activePort1) {
+                            activePort1 = true;
+                        } else if (port.getPortIndex() == 0 && port.getLogicalSlotIndex() == 0 && !activePort0) {
+                            activePort0 = true;
+                        } else {
+                            return false;
+                        }
                     }
                 }
-                if (!active) { return false; }
+                if (!activePort1) { return false; }
             }
         }
         return target;

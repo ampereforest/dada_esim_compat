@@ -31,6 +31,10 @@ class MainActivity : ComponentActivity() {
                     onSetProfileEnabled = { profile, enable ->
                         viewModel.setProfileEnabled(profile, enable)
                     },
+                    onConfirmSlotPick = { profile, slot ->
+                        viewModel.setProfileEnabledOnSlot(profile, enable = true, targetLogicalSlot = slot)
+                    },
+                    onDismissSlotPicker = { viewModel.dismissSlotPicker() },
                     onRenameProfile = { iccid, nickname, onDone ->
                         viewModel.renameProfile(iccid, nickname, onDone)
                     },

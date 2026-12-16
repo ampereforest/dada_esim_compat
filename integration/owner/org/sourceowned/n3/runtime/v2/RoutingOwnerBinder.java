@@ -100,7 +100,7 @@ public final class RoutingOwnerBinder extends Binder {
                     if (!foreground.allowed(uid)) throw new SecurityException("foreground unlocked primary-user provider required");
                     if (code == Protocol.SELECT) {
                         int destination = data.readInt(); end(data);
-                        if (destination != 0 && destination != 1) throw new IllegalArgumentException("destination");
+                        if (destination < 0 || destination > 2) throw new IllegalArgumentException("destination");
                         Model.FullMap map = ownerMap();
                         result = new Bundle();
                         result.putString("consent_token", tokens.issue(uid, destination, map.toString(), SystemClock.elapsedRealtimeNanos()));
@@ -155,7 +155,7 @@ public final class RoutingOwnerBinder extends Binder {
             long identity = Binder.clearCallingIdentity();
             try {
                 reconcile();
-                if (intent.blocked() || !readback.routeMatches(1)) { result.putString("status", "ESIM_ROUTE_REQUIRED"); return result; }
+                if (intent.blocked() || (!readback.routeMatches(1) && !readback.routeMatches(2))) { result.putString("status", "ESIM_ROUTE_REQUIRED"); return result; }
             } catch (Exception missing) { result.putString("status", "GET_UNAVAILABLE_NO_ADMISSION"); return result; }
             finally { Binder.restoreCallingIdentity(identity); }
             lpaUid = uid; lpaOwner = lifetime; lpaToken = java.util.UUID.randomUUID().toString();
@@ -213,8 +213,10 @@ public final class RoutingOwnerBinder extends Binder {
             public boolean originalRouteStable(Model.FullMap original) throws Exception {
                 long identity = Binder.clearCallingIdentity();
                 try {
-                    for (int choice = 0; choice <= 1; choice++) {
-                        Model.FullMap expected = Model.FullMap.forChoice(choice == 1 ? Model.Choice.ESIM : Model.Choice.PHYSICAL_SIM_2);
+                    for (int choice = 0; choice <= 2; choice++) {
+                        Model.Choice target = choice == 2 ? Model.Choice.DUAL_ESIM
+                                : choice == 1 ? Model.Choice.ESIM : Model.Choice.PHYSICAL_SIM_2;
+                        Model.FullMap expected = Model.FullMap.forChoice(target);
                         if (expected.equals(original)) return readback.routeStable(choice);
                     }
                     return false;

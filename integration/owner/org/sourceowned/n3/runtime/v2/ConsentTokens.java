@@ -17,7 +17,7 @@ public final class ConsentTokens {
     private final Map<String, Request> pending = new HashMap<>();
     private final SecureRandom random = new SecureRandom();
     public synchronized String issue(int uid, int destination, String baseline, long now) {
-        if (destination != 0 && destination != 1) throw new IllegalArgumentException("destination");
+        if (destination < 0 || destination > 2) throw new IllegalArgumentException("destination");
         pending.entrySet().removeIf(entry -> now - entry.getValue().issued < 0 || now - entry.getValue().issued >= 30_000_000_000L);
         if (pending.size() >= 16) throw new IllegalStateException("consent slots full");
         byte[] bytes = new byte[32]; random.nextBytes(bytes);

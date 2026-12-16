@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -81,6 +82,8 @@ fun EsimManageScreen(
     onRefresh: () -> Unit,
     onSwitchRoute: (Boolean) -> Unit,
     onSetProfileEnabled: (EsimProfile, Boolean) -> Unit,
+    onConfirmSlotPick: (EsimProfile, Int) -> Unit,
+    onDismissSlotPicker: () -> Unit,
     onRenameProfile: (String, String, () -> Unit) -> Unit,
     onDownloadProfile: (String, String?, () -> Unit, () -> Unit) -> Unit,
     onOpenFallbackOpenEuicc: () -> Unit,
@@ -162,7 +165,7 @@ fun EsimManageScreen(
                             CouiSwitchRow(
                                 checked = isEsim,
                                 enabled = !state.loadingInitial && route?.durablePending != true,
-                                isLoading = state.switchingRoute,
+                                isLoading = state.switchingRoute && state.busyTitle == null,
                                 position = if (eid.isNotEmpty()) CouiRowPosition.Head else CouiRowPosition.Full,
                                 onCheckedChange = { targetEsim ->
                                     onSwitchRoute(targetEsim)
@@ -178,6 +181,8 @@ fun EsimManageScreen(
                                         "Checking SIM 2 routing…"
                                     route?.durablePending == true ->
                                         "Hardware route switch pending reconciliation"
+                                    route?.isDualEsim == true ->
+                                        "Dual eSIM active on SIM 1 & SIM 2"
                                     isEsim ->
                                         "SIM slot 2 is routed to Embedded eSIM"
                                     else ->
@@ -285,7 +290,7 @@ fun EsimManageScreen(
                                             endContent = {
                                                 CouiSwitch(
                                                     checked = profile.enabled,
-                                                    isLoading = state.switchingProfileIccid == profile.iccid,
+                                                    isLoading = state.switchingProfileIccid == profile.iccid && state.busyTitle == null,
                                                     enabled = state.busyTitle == null,
                                                     onCheckedChange = { enable ->
                                                         onSetProfileEnabled(profile, enable)
@@ -293,13 +298,43 @@ fun EsimManageScreen(
                                                 )
                                             },
                                         ) {
-                                            Text(
-                                                text = title,
-                                                style = CouiTheme.typography.rowTitle,
-                                                color = colors.onSurface,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
+                                            val slotBadge = when (profile.activeSlot) {
+                                                0 -> "SIM 1"
+                                                1 -> "SIM 2"
+                                                else -> null
+                                            }
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = title,
+                                                    style = CouiTheme.typography.rowTitle,
+                                                    color = colors.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
+                                                )
+                                                if (slotBadge != null) {
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    val badgeShape = ContinuousRoundedRectangle(6.dp)
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(badgeShape)
+                                                            .background(colors.primary.copy(alpha = 0.12f), badgeShape)
+                                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = slotBadge,
+                                                            style = CouiTheme.typography.sectionTitle.copy(
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                            ),
+                                                            color = colors.primary,
+                                                            maxLines = 1,
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             Text(
                                                 text = providerSubtitle,
                                                 style = CouiTheme.typography.summary,
@@ -637,6 +672,93 @@ fun EsimManageScreen(
                         Spacer(modifier = Modifier.height(16.dp))
                     }
                 }
+            }
+        }
+    }
+
+    // Authentic COUI 17 Dual-eSIM Slot Picker Popup (Rule 3: 3rd profile when 2 are active)
+    state.slotPickerProfile?.let { targetProfile ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val targetName = targetProfile.displayName.ifEmpty {
+            targetProfile.providerName.ifEmpty { "this eSIM" }
+        }
+        val slot0Current = state.profiles.firstOrNull { it.activeSlot == 0 }?.let {
+            it.displayName.ifEmpty { it.providerName.ifEmpty { "Active eSIM" } }
+        } ?: "Active eSIM"
+        val slot1Current = state.profiles.firstOrNull { it.activeSlot == 1 }?.let {
+            it.displayName.ifEmpty { it.providerName.ifEmpty { "Active eSIM" } }
+        } ?: "Active eSIM"
+
+        ModalBottomSheet(
+            onDismissRequest = onDismissSlotPicker,
+            sheetState = sheetState,
+            containerColor = colors.surfaceContainer,
+            scrimColor = colors.windowDimming,
+            shape = ContinuousRoundedRectangle(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = "Choose SIM slot",
+                    style = CouiTheme.typography.topBarTitle,
+                    color = colors.onSurface,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Two eSIMs are active. Choose which slot to replace with $targetName.",
+                    style = CouiTheme.typography.summary,
+                    color = colors.onSurfaceVariantSummary,
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                CouiCard(backgroundColor = colors.surface) {
+                    CouiArrowRow(
+                        title = "SIM 1",
+                        summary = "Currently: $slot0Current",
+                        position = CouiRowPosition.Head,
+                        startContent = {
+                            Icon(
+                                imageVector = Icons.Rounded.SimCard,
+                                contentDescription = null,
+                                tint = colors.primary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        },
+                        onClick = {
+                            performCouiSwitchHaptic(view)
+                            onConfirmSlotPick(targetProfile, 0)
+                        },
+                    )
+                    CouiDivider()
+                    CouiArrowRow(
+                        title = "SIM 2",
+                        summary = "Currently: $slot1Current",
+                        position = CouiRowPosition.Tail,
+                        startContent = {
+                            Icon(
+                                imageVector = Icons.Rounded.SimCard,
+                                contentDescription = null,
+                                tint = colors.primary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        },
+                        onClick = {
+                            performCouiSwitchHaptic(view)
+                            onConfirmSlotPick(targetProfile, 1)
+                        },
+                    )
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                CouiPillButton(
+                    text = "Cancel",
+                    primary = false,
+                    onClick = onDismissSlotPicker,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }
