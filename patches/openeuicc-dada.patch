@@ -45,7 +45,7 @@ index f0938b9..92cd79e 100644
  
          <activity
 diff --git a/app-common/src/main/java/im/angry/openeuicc/core/DefaultEuiccChannelManager.kt b/app-common/src/main/java/im/angry/openeuicc/core/DefaultEuiccChannelManager.kt
-index 84c1d9b..0681004 100644
+index 84c1d9b..a48cd52 100644
 --- a/app-common/src/main/java/im/angry/openeuicc/core/DefaultEuiccChannelManager.kt
 +++ b/app-common/src/main/java/im/angry/openeuicc/core/DefaultEuiccChannelManager.kt
 @@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.Mutex
@@ -251,7 +251,18 @@ index 84c1d9b..0681004 100644
                          usbChannels
                      } else {
                          // tryOpenEuiccChannel() will automatically dispose of invalid channels
-@@ -330,18 +354,13 @@ open class DefaultEuiccChannelManager(
+@@ -315,7 +339,9 @@ open class DefaultEuiccChannelManager(
+                     }
+                     check(channels.isNotEmpty()) { "No channel" }
+                     check(channels.all { it.valid }) { "Invalid channel" }
+-                    check(numChannelsBefore > 0 && channels.size >= numChannelsBefore) { "Less channels than before" }
++                    // The count can be 0: a subscription refresh may have discarded the stale channel
++                    // first. The caller verifies the profile state on the reopened channel anyway.
++                    check(channels.size >= numChannelsBefore) { "Less channels than before" }
+                     break
+                 } catch (e: Exception) {
+                     Log.d(
+@@ -330,18 +356,13 @@ open class DefaultEuiccChannelManager(
      }
  
      override fun flowInternalEuiccPorts(): Flow<Pair<Int, Int>> = flow {
@@ -276,7 +287,7 @@ index 84c1d9b..0681004 100644
      }.flowOn(Dispatchers.IO)
  
      override fun flowAllOpenEuiccPorts(): Flow<Pair<Int, Int>> =
-@@ -355,13 +374,18 @@ open class DefaultEuiccChannelManager(
+@@ -355,13 +376,18 @@ open class DefaultEuiccChannelManager(
          slotId: Int,
          portId: Int
      ): Flow<EuiccChannel.SecureElementId> = flow {
@@ -298,7 +309,7 @@ index 84c1d9b..0681004 100644
              usbManager.deviceList.values.forEach { device ->
                  Log.i(
                      TAG,
-@@ -393,7 +417,7 @@ open class DefaultEuiccChannelManager(
+@@ -393,7 +419,7 @@ open class DefaultEuiccChannelManager(
                      }
                  } catch (e: Exception) {
                      // Ignored -- skip forward
@@ -307,7 +318,7 @@ index 84c1d9b..0681004 100644
                  }
  
                  ccidCtx.allowDisconnect = true
-@@ -407,14 +431,17 @@ open class DefaultEuiccChannelManager(
+@@ -407,14 +433,17 @@ open class DefaultEuiccChannelManager(
              return@withContext Pair(null, false)
          }
  
@@ -5454,7 +5465,7 @@ index 9effca8..687064f 100644
      compilerOptions {
          jvmTarget = JvmTarget.JVM_11
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index 6fde43b..c661196 100644
+index 6fde43b..0829a54 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
 @@ -9,14 +9,20 @@
@@ -5535,7 +5546,7 @@ index 6fde43b..c661196 100644
                  <action android:name="android.service.euicc.action.PROVISION_EMBEDDED_SUBSCRIPTION" />
  
                  <category android:name="android.intent.category.DEFAULT" />
-@@ -56,6 +79,37 @@
+@@ -56,6 +79,38 @@
              </intent-filter>
          </activity>
  
@@ -5552,6 +5563,7 @@ index 6fde43b..c661196 100644
 +
 +        <!-- Only native Manage can open this child; extras never authorize confirmation. -->
 +        <activity android:name=".ui.DadaRouteChoiceActivity" android:exported="false" />
++        <activity android:name=".ui.DadaProfileManagerActivity" android:exported="false" />
 +
 +        <!-- Only protected native/platform callers may bypass the Add entry. -->
 +        <activity
@@ -5573,7 +5585,7 @@ index 6fde43b..c661196 100644
          <!--
              LUI resolution activity, started by com.android.phone's
              EuiccResolutionUiDispatcherActivity. Like all LUI components, it must require
-@@ -67,7 +121,7 @@
+@@ -67,7 +122,7 @@
              android:exported="true"
              android:permission="android.permission.BIND_EUICC_SERVICE"
              android:theme="@style/Theme.App.DeepLinkTransparent">
@@ -5584,10 +5596,10 @@ index 6fde43b..c661196 100644
                  <action android:name="android.service.euicc.action.RESOLVE_RESOLVABLE_ERRORS" />
 diff --git a/app/src/main/aidl/im/angry/openeuicc/bridge/IDadaEsimBridge.aidl b/app/src/main/aidl/im/angry/openeuicc/bridge/IDadaEsimBridge.aidl
 new file mode 100644
-index 0000000..2cacf29
+index 0000000..41ba82c
 --- /dev/null
 +++ b/app/src/main/aidl/im/angry/openeuicc/bridge/IDadaEsimBridge.aidl
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,17 @@
 +package im.angry.openeuicc.bridge;
 +
 +import android.os.Bundle;
@@ -5601,6 +5613,9 @@ index 0000000..2cacf29
 +    Bundle renameProfile(String iccid, String newNickname);
 +    Bundle downloadProfile(String smdpActivationCode, String confirmationCode);
 +    Bundle setProfileEnabledOnSlot(String iccid, boolean enabled, int targetLogicalSlot);
++    // Appended so existing transaction codes keep their meaning.
++    Bundle deleteProfile(String iccid);
++    Bundle getProvisioningIntent();
 +}
 diff --git a/app/src/main/java/im/angry/openeuicc/PrivilegedOpenEuiccApplication.kt b/app/src/main/java/im/angry/openeuicc/PrivilegedOpenEuiccApplication.kt
 index 67acb37..92aacfb 100644
@@ -6185,7 +6200,7 @@ index 0000000..aa33e94
 +}
 diff --git a/app/src/main/java/im/angry/openeuicc/n3/N3Report.kt b/app/src/main/java/im/angry/openeuicc/n3/N3Report.kt
 new file mode 100644
-index 0000000..d311fdf
+index 0000000..7d03e6a
 --- /dev/null
 +++ b/app/src/main/java/im/angry/openeuicc/n3/N3Report.kt
 @@ -0,0 +1,84 @@
@@ -6198,7 +6213,7 @@ index 0000000..d311fdf
 +/** Explicit field/value allowlist: never serialize an owner Bundle, token, error or identifiers. */
 +internal object N3Report {
 +    private val statuses = setOf(
-+        "COMMITTED", "PENDING_ROUTE_READBACK", "FAILED_NOT_STARTED", "ESIM_ROUTE_REQUIRED",
++        "COMMITTED", "PENDING_ROUTE_READBACK", "PENDING_DUAL_DETACH_READBACK", "FAILED_NOT_STARTED", "ESIM_ROUTE_REQUIRED",
 +        "REAL_READBACK_SUBSET", "CONFIRM_EXPLICIT_ROUTE_IN_FOREGROUND_UI",
 +        "MAP_MATCH_NO_WRITES_ROUTE_TYPE_NOT_VERIFIED", "OWNER_BUSY_RECONFIRM_REQUIRED",
 +        "STALE_MAP_RECONFIRM_REQUIRED", "DURABLE_PENDING_REQUIRES_RECONCILIATION",
@@ -6369,14 +6384,15 @@ index 0000000..db6650c
 +}
 diff --git a/app/src/main/java/im/angry/openeuicc/service/DadaEsimBridgeService.kt b/app/src/main/java/im/angry/openeuicc/service/DadaEsimBridgeService.kt
 new file mode 100644
-index 0000000..be35447
+index 0000000..adb11e0
 --- /dev/null
 +++ b/app/src/main/java/im/angry/openeuicc/service/DadaEsimBridgeService.kt
-@@ -0,0 +1,863 @@
+@@ -0,0 +1,990 @@
 +package im.angry.openeuicc.service
 +
 +import android.annotation.SuppressLint
 +import android.app.KeyguardManager
++import android.app.PendingIntent
 +import android.app.Service
 +import android.content.Context
 +import android.content.Intent
@@ -6394,9 +6410,11 @@ index 0000000..be35447
 +import im.angry.openeuicc.core.EuiccOperationContext
 +import im.angry.openeuicc.service.EuiccChannelManagerService.Companion.waitDone
 +import im.angry.openeuicc.ui.RouteChoiceSafety
++import im.angry.openeuicc.ui.wizard.DownloadWizardActivity
 +import im.angry.openeuicc.util.*
 +import kotlinx.coroutines.Dispatchers
 +import kotlinx.coroutines.delay
++import kotlinx.coroutines.withTimeoutOrNull
 +import kotlinx.coroutines.flow.first
 +import kotlinx.coroutines.runBlocking
 +import kotlinx.coroutines.sync.Mutex
@@ -6415,7 +6433,7 @@ index 0000000..be35447
 + * Privileged Binder bridge exposing N3 routing & MEP Dual-eSIM profile management
 + * to the signature-matched ColorOS Settings UI (DadaEsimUI).
 + *
-+ * Strictly forbids profile deletion and memory reset.
++ * Deletes only a disabled profile the user confirmed in the calling UI. Memory reset is not exposed.
 + */
 +class DadaEsimBridgeService : Service(), PrivilegedEuiccContextMarker {
 +    companion object {
@@ -6426,6 +6444,10 @@ index 0000000..be35447
 +        private const val MAP_DUAL_ESIM = "[0:1:0, 1:1:1]"
 +        private const val PREFS_NAME = "dada_esim_bridge_prefs"
 +        private const val KEY_DISABLED_PSIM1_SUBID = "disabled_psim1_subid"
++        private const val UNLOCK_WAIT_MILLIS = 60_000L
++        private const val KEY_RESTORE_PENDING = "restore_pending"
++        private const val KEY_REMEMBERED_PORT0 = "remembered_port0"
++        private const val KEY_REMEMBERED_PORT1 = "remembered_port1"
 +        private const val SIM_STATE_LOADED_COMPAT = 10
 +    }
 +
@@ -6648,6 +6670,39 @@ index 0000000..be35447
 +        out.putString("slot1_active_iccid", slot1Iccid)
 +    }
 +
++    @SuppressLint("MissingPermission")
++    private fun populateProfileTelephonyMetadata(out: Bundle, iccid: String) {
++        val sm = getSystemService(SubscriptionManager::class.java) ?: return
++        val sub = getAllSubscriptionsCompat(sm).firstOrNull { info ->
++            runCatching { info.iccId == iccid }.getOrDefault(false)
++        } ?: return
++        runCatching { sub.number }
++            .getOrNull()
++            ?.takeIf { it.isNotBlank() }
++            ?.let { out.putString("phone_number", it) }
++        val tm = runCatching { telephonyManager.createForSubscriptionId(sub.subscriptionId) }
++            .getOrNull() ?: return
++        val familyMask = runCatching {
++            TelephonyManager::class.java
++                .getMethod("getSupportedRadioAccessFamily")
++                .invoke(tm) as? Number
++        }.getOrNull()?.toLong() ?: return
++        val labels = listOf(
++            "NETWORK_TYPE_BITMASK_NR" to "5G",
++            "NETWORK_TYPE_BITMASK_LTE" to "4G",
++            "NETWORK_TYPE_BITMASK_UMTS" to "3G",
++            "NETWORK_TYPE_BITMASK_GSM" to "2G",
++        )
++        labels.mapNotNull { (fieldName, label) ->
++            val mask = runCatching {
++                (TelephonyManager::class.java.getField(fieldName).get(null) as Number).toLong()
++            }.getOrNull()
++            label.takeIf { mask != null && familyMask and mask != 0L }
++        }.joinToString("/")
++            .takeIf { it.isNotEmpty() }
++            ?.let { out.putString("network_types", it) }
++    }
++
 +    private fun readOwnerStatusOrNull(): Bundle? =
 +        runCatching {
 +            routeWorker.submit<Bundle> { RoutingOwnerClient.connect().status() }
@@ -6667,15 +6722,23 @@ index 0000000..be35447
 +        }
 +    }
 +
++    private fun isLocked() = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
++
++    private fun lockedRefusal(): Bundle? = if (!isLocked()) null else Bundle().apply {
++        putBoolean("ok", false)
++        putString("status", "KEYGUARD_LOCKED")
++        putString("error", "Unlock device before changing eSIM state")
++    }
++
++    /**
++     * Entry points refuse to start while locked. MagicOS also locks the phone when a SIM disappears,
++     * which can happen between two steps of one operation, and the route owner requires an unlocked
++     * phone for each step. So a later step waits for the user to unlock instead of stopping halfway.
++     */
 +    private suspend fun performRouteSwitch(destination: Int): Bundle {
 +        val out = Bundle()
-+        val km = getSystemService(KeyguardManager::class.java)
-+        if (km?.isKeyguardLocked == true) {
-+            out.putBoolean("ok", false)
-+            out.putString("status", "KEYGUARD_LOCKED")
-+            out.putString("error", "Unlock device before switching eSIM hardware route")
-+            return out
-+        }
++        withTimeoutOrNull(UNLOCK_WAIT_MILLIS) { while (isLocked()) delay(500) }
++        lockedRefusal()?.let { return it }
 +        val probe = safetyProbe()
 +        if (!RouteChoiceSafety.allowed(probe)) {
 +            out.putBoolean("ok", false)
@@ -6746,28 +6809,69 @@ index 0000000..be35447
 +    }
 +
 +    private suspend fun readActivePortIccids(): Pair<String?, String?> {
-+        var port0Active: String? = null
-+        var port1Active: String? = null
++        val card = resolveActiveEuiccCard() ?: error("eUICC unavailable")
++        check(card.physicalSlotIndex == 1) { "Unexpected eUICC slot" }
++        check(isPortActiveOnEuicc(1)) { "eUICC port 1 is not mapped" }
 +        val port0Up = isPortActiveOnEuicc(0)
-+        withChannelService { svc ->
++        return withChannelService { svc ->
 +            val seId = EuiccChannel.SecureElementId.DEFAULT
-+            val p1 = resolveSlotAndPort(svc, preferredPort = 1)
-+            if (p1 != null) {
-+                runCatching {
-+                    svc.euiccChannelManager.withEuiccChannel(p1.first, p1.second, seId) { ch ->
-+                        port1Active = ch.lpa.profiles.operational.firstOrNull { it.isEnabled }?.iccid
-+                    }
++            suspend fun readPort(port: Int): String? =
++                svc.euiccChannelManager.withEuiccChannel(1, port, seId) { channel ->
++                    val enabled = channel.lpa.profiles.operational.filter { it.isEnabled }
++                    check(enabled.size <= 1) { "Ambiguous enabled profile on port $port" }
++                    enabled.singleOrNull()?.iccid
 +                }
-+            }
-+            if (port0Up) {
-+                runCatching {
-+                    svc.euiccChannelManager.withEuiccChannel(1, 0, seId) { ch ->
-+                        port0Active = ch.lpa.profiles.operational.firstOrNull { it.isEnabled }?.iccid
-+                    }
-+                }
-+            }
++            val port1 = readPort(1)
++            val port0 = if (port0Up) readPort(0) else null
++            port0 to port1
 +        }
-+        return port0Active to port1Active
++    }
++
++    private fun committedRoute(map: String) = Bundle().apply {
++        putBoolean("ok", true)
++        putString("status", "COMMITTED")
++        putString("map", map)
++        putBoolean("is_esim", map != MAP_PSIM2)
++        putBoolean("is_dual_esim", map == MAP_DUAL_ESIM)
++        putInt("route_mode", when (map) {
++            MAP_DUAL_ESIM -> Protocol.DUAL_ESIM
++            MAP_ESIM -> Protocol.ESIM
++            else -> Protocol.PSIM2
++        })
++    }
++
++    private suspend fun restoreRememberedProfiles(currentMap: String): Bundle {
++        val prefs = bridgePrefs()
++        val pending = prefs.getBoolean(KEY_RESTORE_PENDING, false)
++        val remembered0 = prefs.getString(KEY_REMEMBERED_PORT0, null)?.takeIf { it.isNotEmpty() }
++        val remembered1 = prefs.getString(KEY_REMEMBERED_PORT1, null)?.takeIf { it.isNotEmpty() }
++        var map = currentMap
++        if (map == MAP_PSIM2) {
++            val single = performRouteSwitch(Protocol.ESIM)
++            if (!single.getBoolean("ok")) return single
++            map = MAP_ESIM
++        }
++        if (!pending) return committedRoute(map)
++        val targetMap = if (remembered0 != null) MAP_DUAL_ESIM else MAP_ESIM
++        if (map != targetMap) {
++            val route = performRouteSwitch(if (remembered0 != null) Protocol.DUAL_ESIM else Protocol.ESIM)
++            if (!route.getBoolean("ok")) return route
++            map = targetMap
++        }
++        val (current0, current1) = readActivePortIccids()
++        for ((port, desired, current) in listOf(Triple(1, remembered1, current1), Triple(0, remembered0, current0))) {
++            if (desired == current) continue
++            val result = if (desired == null) {
++                runProfileSwitchOnPort(1, port, checkNotNull(current), enable = false)
++            } else {
++                runProfileSwitchOnPort(1, port, desired, enable = true)
++            }
++            if (!result.getBoolean("ok")) return result
++        }
++        check(readActivePortIccids() == (remembered0 to remembered1)) { "Restored profile assignments not verified" }
++        check(prefs.edit().remove(KEY_RESTORE_PENDING)
++            .remove(KEY_REMEMBERED_PORT0).remove(KEY_REMEMBERED_PORT1).commit()) { "Restore state persistence failed" }
++        return committedRoute(map)
 +    }
 +
 +    private suspend fun runProfileSwitchOnPort(
@@ -6781,11 +6885,11 @@ index 0000000..be35447
 +            val seId = EuiccChannel.SecureElementId.DEFAULT
 +            // Wait briefly for channel availability after a slot-map transition
 +            var available = false
-+            repeat(6) { attempt ->
++            for (attempt in 0 until 6) {
 +                val ports = svc.euiccChannelManager.findAvailablePorts(physSlot)
 +                if (portId in ports) {
 +                    available = true
-+                    return@repeat
++                    break
 +                }
 +                if (attempt < 5) {
 +                    svc.euiccChannelManager.invalidate()
@@ -6799,6 +6903,17 @@ index 0000000..be35447
 +            }
 +            val ctx = svc.euiccChannelManager.withEuiccChannel(physSlot, portId, seId) { ch ->
 +                EuiccOperationContext.capture(ch, profileIccid = iccid)
++            }
++            // A port keeps its enabled profile while unmapped, so an interrupted switch can leave the
++            // requested state already in place; the card rejects the repeated command.
++            val alreadyDone = svc.euiccChannelManager.withEuiccChannel(physSlot, portId, seId) { ch ->
++                ch.lpa.profiles.operational.any { it.iccid == iccid && it.isEnabled } == enable
++            }
++            if (alreadyDone) {
++                svc.euiccChannelManager.onProfileSwitchAccepted(ctx)
++                out.putBoolean("ok", true)
++                out.putInt("active_slot", if (enable) portId else -1)
++                return@withChannelService
 +            }
 +            val handle = svc.launchProfileSwitchTask(
 +                slotId = physSlot,
@@ -6817,6 +6932,7 @@ index 0000000..be35447
 +            } else {
 +                out.putBoolean("ok", false)
 +                out.putString("error", err.message ?: err.javaClass.simpleName)
++                Log.w(TAG, "Port $portId switch enable=$enable failed: ${err.javaClass.simpleName}")
 +            }
 +        }
 +        return out
@@ -6873,14 +6989,7 @@ index 0000000..be35447
 +        override fun switchSlot2Route(toEsim: Boolean): Bundle = asBridge {
 +            opMutex.withLock {
 +                try {
-+                    val km = getSystemService(KeyguardManager::class.java)
-+                    if (km?.isKeyguardLocked == true) {
-+                        return@withLock Bundle().apply {
-+                            putBoolean("ok", false)
-+                            putString("status", "KEYGUARD_LOCKED")
-+                            putString("error", "Unlock device before switching SIM 2 hardware route")
-+                        }
-+                    }
++                    lockedRefusal()?.let { return@withLock it }
 +                    if (!RouteChoiceSafety.allowed(safetyProbe())) {
 +                        return@withLock Bundle().apply {
 +                            putBoolean("ok", false)
@@ -6888,42 +6997,21 @@ index 0000000..be35447
 +                            putString("error", "Cannot switch route while in a call, airplane mode, or unsafe SIM state")
 +                        }
 +                    }
-+                    val ownerBundle = readOwnerStatusOrNull()
-+                    val curMap = ownerBundle?.getString("framework_complete_map").orEmpty()
-+                    val isDualNow = curMap == MAP_DUAL_ESIM || isPortActiveOnEuicc(0)
-+                    val isEsimNow = isDualNow || curMap == MAP_ESIM || isPortActiveOnEuicc(1)
++                    val curMap = readOwnerStatusOrNull()?.getString("framework_complete_map").orEmpty()
++                    check(curMap in setOf(MAP_PSIM2, MAP_ESIM, MAP_DUAL_ESIM)) { "Complete route unavailable" }
++                    if (toEsim) return@withLock restoreRememberedProfiles(curMap)
++                    if (curMap == MAP_PSIM2) return@withLock committedRoute(curMap)
 +
-+                    if (toEsim) {
-+                        if (isEsimNow) {
-+                            return@withLock Bundle().apply {
-+                                putBoolean("ok", true)
-+                                putString("status", "COMMITTED")
-+                                putString("map", curMap.ifEmpty { MAP_ESIM })
-+                                putBoolean("is_esim", true)
-+                                putBoolean("is_dual_esim", isDualNow)
-+                                putInt("route_mode", if (isDualNow) Protocol.DUAL_ESIM else Protocol.ESIM)
-+                            }
-+                        }
-+                        return@withLock performRouteSwitch(Protocol.ESIM)
++                    val prefs = bridgePrefs()
++                    if (!prefs.getBoolean(KEY_RESTORE_PENDING, false)) {
++                        val (port0, port1) = readActivePortIccids()
++                        check(prefs.edit().putString(KEY_REMEMBERED_PORT0, port0)
++                            .putString(KEY_REMEMBERED_PORT1, port1)
++                            .putBoolean(KEY_RESTORE_PENDING, true).commit()) { "Restore state persistence failed" }
 +                    }
-+
-+                    // Rule 4: Disabling eSIM from Dual-eSIM turns off BOTH active eSIM profiles
-+                    // cleanly and restores physical SIM routing cleanly.
-+                    if (isDualNow) {
-+                        val (p0Iccid, p1Iccid) = runCatching { readActivePortIccids() }.getOrDefault(null to null)
-+                        if (p0Iccid != null) {
-+                            val d0 = runProfileSwitchOnPort(1, 0, p0Iccid, enable = false)
-+                            if (!d0.getBoolean("ok")) {
-+                                Log.w(TAG, "Port 0 disable before Dual->PSIM2 returned: ${d0.getString("error")}")
-+                            }
-+                        }
-+                        if (p1Iccid != null) {
-+                            val d1 = runProfileSwitchOnPort(1, 1, p1Iccid, enable = false)
-+                            if (!d1.getBoolean("ok")) {
-+                                Log.w(TAG, "Port 1 disable before Dual->PSIM2 returned: ${d1.getString("error")}")
-+                            }
-+                        }
-+                    }
++                    // Save the logical assignments before detaching the ports. The
++                    // hardware mux removes the subscriptions from Android without
++                    // erasing or resetting their eUICC profiles.
 +                    performRouteSwitch(Protocol.PSIM2)
 +                } catch (t: Throwable) {
 +                    Log.e(TAG, "switchSlot2Route failed: ${t.message}", t)
@@ -6975,7 +7063,7 @@ index 0000000..be35447
 +                            port0ActiveIccid != null && p.iccid == port0ActiveIccid -> 0
 +                            else -> -1
 +                        }
-+                        out.add(Bundle().apply {
++                        val row = Bundle().apply {
 +                            putString("iccid", p.iccid)
 +                            putString("name", p.name)
 +                            putString("nickname", p.nickName)
@@ -6985,7 +7073,9 @@ index 0000000..be35447
 +                            putInt("active_slot", activeSlot)
 +                            putString("isdp_aid", p.isdpAID)
 +                            putString("eid", eid)
-+                        })
++                        }
++                        if (activeSlot != -1) populateProfileTelephonyMetadata(row, p.iccid)
++                        out.add(row)
 +                    }
 +                }
 +            } catch (t: Throwable) {
@@ -7016,11 +7106,12 @@ index 0000000..be35447
 +                        putString("error", "Invalid target slot: $targetLogicalSlot")
 +                    }
 +                }
++                lockedRefusal()?.let { return@withLock it }
 +                try {
-+                    val ownerBundle = readOwnerStatusOrNull()
-+                    val curMap = ownerBundle?.getString("framework_complete_map").orEmpty()
-+                    val isDualNow = curMap == MAP_DUAL_ESIM || isPortActiveOnEuicc(0)
-+                    val isEsimNow = isDualNow || curMap == MAP_ESIM || isPortActiveOnEuicc(1)
++                    check(!bridgePrefs().getBoolean(KEY_RESTORE_PENDING, false)) { "Complete global eSIM restore first" }
++                    val curMap = readOwnerStatusOrNull()?.getString("framework_complete_map").orEmpty()
++                    val isDualNow = curMap == MAP_DUAL_ESIM
++                    val isEsimNow = isDualNow || curMap == MAP_ESIM
 +                    if (!isEsimNow) {
 +                        return@withLock Bundle().apply {
 +                            putBoolean("ok", false)
@@ -7036,9 +7127,7 @@ index 0000000..be35447
 +                                if (!d0.getBoolean("ok")) return@withLock d0
 +                                // Port 0 is now empty; revert [0:1:0, 1:1:1] -> [0:0:0, 1:1:1] so physical SIM 1 returns.
 +                                val rev = performRouteSwitch(Protocol.ESIM)
-+                                if (!rev.getBoolean("ok")) {
-+                                    Log.w(TAG, "Auto-revert Dual->Single after Port 0 disable returned: ${rev.getString("error")}")
-+                                }
++                                if (!rev.getBoolean("ok")) return@withLock rev
 +                                Bundle().apply {
 +                                    putBoolean("ok", true)
 +                                    putInt("active_slot", -1)
@@ -7048,7 +7137,8 @@ index 0000000..be35447
 +                                val d1 = runProfileSwitchOnPort(1, 1, iccid, enable = false)
 +                                if (!d1.getBoolean("ok")) return@withLock d1
 +                                if (isDualNow && p0Active == null) {
-+                                    runCatching { performRouteSwitch(Protocol.ESIM) }
++                                    val rev = performRouteSwitch(Protocol.ESIM)
++                                    if (!rev.getBoolean("ok")) return@withLock rev
 +                                }
 +                                Bundle().apply {
 +                                    putBoolean("ok", true)
@@ -7158,6 +7248,58 @@ index 0000000..be35447
 +                    out.putString("error", t.message ?: t.javaClass.simpleName)
 +                }
 +                out
++            }
++        }
++
++        override fun deleteProfile(iccid: String): Bundle = asBridge {
++            opMutex.withLock {
++                val out = Bundle()
++                val km = getSystemService(KeyguardManager::class.java)
++                val refusal = when {
++                    !iccid.matches(Regex("[0-9]{10,22}")) -> "INVALID_ICCID"
++                    km?.isKeyguardLocked == true -> "KEYGUARD_LOCKED"
++                    else -> null
++                }
++                if (refusal != null) {
++                    out.putBoolean("ok", false)
++                    out.putString("status", refusal)
++                    return@withLock out
++                }
++                try {
++                    // A profile active on either port must be turned off first. The delete task
++                    // repeats the enabled check on its own channel and verifies the inventory after.
++                    val active = readActivePortIccids()
++                    check(iccid != active.first && iccid != active.second) { "Profile is enabled" }
++                    withChannelService { svc ->
++                        val seId = EuiccChannel.SecureElementId.DEFAULT
++                        val sp = resolveSlotAndPort(svc, preferredPort = 1)
++                            ?: throw IllegalStateException("eUICC channel unavailable")
++                        val ctx = svc.euiccChannelManager.withEuiccChannel(sp.first, sp.second, seId) { ch ->
++                            EuiccOperationContext.capture(ch, profileIccid = iccid)
++                        }
++                        val handle = svc.launchProfileDeleteTask(sp.first, sp.second, seId, iccid, ctx)
++                        val err = handle.stateFlow.waitDone(60_000L)
++                        svc.waitForForegroundTask()
++                        if (err != null) throw err
++                        out.putBoolean("ok", true)
++                    }
++                } catch (t: Throwable) {
++                    Log.e(TAG, "deleteProfile failed: ${t.javaClass.simpleName}")
++                    out.putBoolean("ok", false)
++                    out.putString("status", "DELETE_FAILED")
++                }
++                out
++            }
++        }
++
++        override fun getProvisioningIntent(): Bundle = asBridge {
++            Bundle().apply {
++                putParcelable("intent", PendingIntent.getActivity(
++                    this@DadaEsimBridgeService, 0,
++                    Intent(this@DadaEsimBridgeService, DownloadWizardActivity::class.java),
++                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
++                ))
++                putBoolean("ok", true)
 +            }
 +        }
 +
@@ -8542,6 +8684,165 @@ index 0000000..b523d74
 +        }
 +    }
 +}
+diff --git a/app/src/main/java/im/angry/openeuicc/ui/DadaProfileManagerActivity.kt b/app/src/main/java/im/angry/openeuicc/ui/DadaProfileManagerActivity.kt
+new file mode 100644
+index 0000000..9f10b4a
+--- /dev/null
++++ b/app/src/main/java/im/angry/openeuicc/ui/DadaProfileManagerActivity.kt
+@@ -0,0 +1,153 @@
++package im.angry.openeuicc.ui
++
++import android.content.Context
++import android.content.Intent
++import android.os.Bundle
++import android.text.method.PasswordTransformationMethod
++import android.widget.Button
++import android.widget.LinearLayout
++import android.widget.ScrollView
++import android.widget.TextView
++import androidx.appcompat.app.AlertDialog
++import androidx.appcompat.app.AppCompatActivity
++import androidx.lifecycle.lifecycleScope
++import im.angry.openeuicc.R
++import im.angry.openeuicc.bridge.IDadaEsimBridge
++import im.angry.openeuicc.service.DadaEsimBridgeService
++import im.angry.openeuicc.util.bindServiceSuspended
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++
++/** OpenEUICC entry for exercising the same privileged backend as native SIM management. */
++class DadaProfileManagerActivity : AppCompatActivity() {
++    private lateinit var content: LinearLayout
++    private var busy = false
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        title = "Manage eSIM profiles"
++        content = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            val padding = (16 * resources.displayMetrics.density).toInt()
++            setPadding(padding, padding, padding, padding)
++        }
++        setContentView(ScrollView(this).apply { addView(content) })
++        refresh()
++    }
++
++    private suspend fun <T> withBridge(operation: (IDadaEsimBridge) -> T): T =
++        withContext(Dispatchers.IO) {
++            val (binder, unbind) = bindServiceSuspended(
++                Intent(this@DadaProfileManagerActivity, DadaEsimBridgeService::class.java),
++                Context.BIND_AUTO_CREATE,
++            )
++            try {
++                operation(checkNotNull(IDadaEsimBridge.Stub.asInterface(binder)))
++            } finally {
++                unbind()
++            }
++        }
++
++    private fun addLabel(value: String, viewId: Int = android.view.View.NO_ID) {
++        content.addView(TextView(this).apply { id = viewId; text = value })
++    }
++
++    private fun addButton(value: String, viewId: Int = android.view.View.NO_ID, operation: () -> Unit) {
++        content.addView(Button(this).apply {
++            id = viewId
++            text = value
++            filterTouchesWhenObscured = true
++            setOnClickListener { if (!busy) operation() }
++        })
++    }
++
++    private suspend fun displayState() {
++        val (state, profiles) = withBridge { bridge ->
++            val state = bridge.routeState
++            val profiles = if (state.getBoolean("is_esim")) bridge.listProfiles() else emptyList()
++            state to profiles
++        }
++        content.removeAllViews()
++        if (!state.getBoolean("ok") || !state.getBoolean("owner_available") || state.getBoolean("durable_pending")) {
++            addLabel("Route unavailable or pending. Read status before another operation.")
++            addButton("Refresh", R.id.dada_refresh, ::refresh)
++            return
++        }
++        val master = state.getBoolean("is_esim")
++        val mode = state.getString("mode", "")
++        addLabel(when (mode) {
++            "DUAL_ESIM" -> "SIM 1 and SIM 2: eSIM"
++            "ESIM" -> "SIM 2: eSIM"
++            "PSIM2" -> "SIM 2: Physical SIM"
++            else -> "SIM route unavailable"
++        }, R.id.dada_route_state)
++        addButton(if (master) "Disable eSIM" else "Enable eSIM", R.id.dada_master) {
++            if (master) mutate { it.switchSlot2Route(false) }
++            else AlertDialog.Builder(this)
++                .setTitle("Enable eSIM?")
++                .setMessage("Turning on eSIM will disable Physical SIM 2.")
++                .setNegativeButton("Cancel", null)
++                .setPositiveButton("Enable") { _, _ -> mutate { it.switchSlot2Route(true) } }
++                .show()
++        }
++        for (profile in profiles) {
++            val identifier = profile.getString("iccid") ?: continue
++            val name = profile.getString("display_name").orEmpty().ifBlank { profile.getString("name").orEmpty() }
++            val enabled = profile.getBoolean("enabled")
++            val logicalSlot = profile.getInt("active_slot", -1)
++            addLabel(name, R.id.dada_profile_name)
++            addLabel(if (enabled) "Enabled — SIM ${logicalSlot + 1}" else "Disabled", R.id.dada_profile_state)
++            content.addView(TextView(this).apply {
++                id = R.id.dada_profile_iccid
++                text = identifier
++                transformationMethod = PasswordTransformationMethod.getInstance()
++                isSaveEnabled = false
++                filterTouchesWhenObscured = true
++                setOnClickListener {
++                    transformationMethod = if (transformationMethod == null) PasswordTransformationMethod.getInstance() else null
++                }
++            })
++            addButton(if (enabled) "Disable $name" else "Enable $name", R.id.dada_profile_action) {
++                mutate(identifier, !enabled) { it.setProfileEnabled(identifier, !enabled) }
++            }
++        }
++        addButton("Refresh", R.id.dada_refresh, ::refresh)
++    }
++
++    private fun refresh() = mutate { Bundle().apply { putBoolean("ok", true) } }
++
++    private fun mutate(profile: String? = null, enabled: Boolean = false,
++                       operation: (IDadaEsimBridge) -> Bundle) {
++        if (busy) return
++        busy = true
++        content.removeAllViews()
++        addLabel("Reading or updating SIM state…")
++        lifecycleScope.launch {
++            try {
++                val result = withBridge(operation)
++                displayState()
++                if (result.getString("status") == "SLOT_PICKER_REQUIRED" && profile != null && enabled) {
++                    AlertDialog.Builder(this@DadaProfileManagerActivity)
++                        .setTitle("Choose SIM slot")
++                        .setItems(arrayOf("SIM 1", "SIM 2")) { _, slot ->
++                            mutate(profile, true) { it.setProfileEnabledOnSlot(profile, true, slot) }
++                        }
++                        .setNegativeButton("Cancel", null)
++                        .show()
++                } else if (!result.getBoolean("ok")) {
++                    addLabel("Operation could not be verified. Refresh the route before retrying.")
++                }
++            } catch (cancelled: CancellationException) {
++                throw cancelled
++            } catch (_: Exception) {
++                content.removeAllViews()
++                addLabel("SIM state unavailable.")
++                addButton("Refresh", R.id.dada_refresh, ::refresh)
++            } finally {
++                busy = false
++            }
++        }
++    }
++}
 diff --git a/app/src/main/java/im/angry/openeuicc/ui/DadaRouteChoiceActivity.kt b/app/src/main/java/im/angry/openeuicc/ui/DadaRouteChoiceActivity.kt
 new file mode 100644
 index 0000000..de92760
@@ -8672,10 +8973,10 @@ index 0000000..de92760
 +}
 diff --git a/app/src/main/java/im/angry/openeuicc/ui/EuiccManageActivity.kt b/app/src/main/java/im/angry/openeuicc/ui/EuiccManageActivity.kt
 new file mode 100644
-index 0000000..91eebae
+index 0000000..a82d4d8
 --- /dev/null
 +++ b/app/src/main/java/im/angry/openeuicc/ui/EuiccManageActivity.kt
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,124 @@
 +package im.angry.openeuicc.ui
 +
 +import android.os.Bundle
@@ -8737,6 +9038,10 @@ index 0000000..91eebae
 +            filterTouchesWhenObscured = true
 +            setOnClickListener { openRouteChoice() }
 +        }
++        findViewById<Button>(R.id.euicc_manage_profiles).apply {
++            filterTouchesWhenObscured = true
++            setOnClickListener { openRouteChoice(DadaProfileManagerActivity::class.java) }
++        }
 +        operation = savedInstanceState?.getBundle(EuiccOperationContext.EXTRA)?.let(EuiccOperationContext::fromBundle)
 +    }
 +
@@ -8776,7 +9081,7 @@ index 0000000..91eebae
 +        if (item.itemId != 0x523202) return super.onOptionsItemSelected(item)
 +        openRouteChoice(); return true
 +    }
-+    private fun openRouteChoice() {
++    private fun openRouteChoice(target: Class<*> = DadaRouteChoiceActivity::class.java) {
 +        lifecycleScope.launch {
 +            try {
 +            awaitEuiccChannelManager()
@@ -8787,7 +9092,7 @@ index 0000000..91eebae
 +                // Owner's lease gate remains authoritative; service unavailability must
 +                // not hide routing when there is no active eUICC channel.
 +            }
-+            routeChoice.launch(Intent(this@EuiccManageActivity, DadaRouteChoiceActivity::class.java))
++            routeChoice.launch(Intent(this@EuiccManageActivity, target))
 +        }
 +    }
 +
@@ -9155,10 +9460,10 @@ index 90956e1..38498a4 100644
  }
 diff --git a/app/src/main/java/im/angry/openeuicc/ui/RouteChoiceSafety.java b/app/src/main/java/im/angry/openeuicc/ui/RouteChoiceSafety.java
 new file mode 100644
-index 0000000..8b66095
+index 0000000..5714ae8
 --- /dev/null
 +++ b/app/src/main/java/im/angry/openeuicc/ui/RouteChoiceSafety.java
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,152 @@
 +package im.angry.openeuicc.ui;
 +
 +import android.content.Context;
@@ -9282,9 +9587,14 @@ index 0000000..8b66095
 +
 +        @Override
 +        public boolean noNativeVsim() throws Exception {
-+            Class<?> type = Class.forName("android.telephony.OplusTelephonyManager");
-+            Object singleton = type.getMethod("getInstance", Context.class).invoke(null, context);
-+            return singleton != null && (Integer) type.getMethod("getVsimId").invoke(singleton) != 1;
++            try {
++                Class<?> type = Class.forName("android.telephony.OplusTelephonyManager");
++                Object singleton = type.getMethod("getInstance", Context.class).invoke(null, context);
++                return singleton != null && (Integer) type.getMethod("getVsimId").invoke(singleton) != 1;
++            } catch (ClassNotFoundException absentOnMagicOs) {
++                return "HNPTP".equals(android.os.Build.DEVICE)
++                        && android.os.Build.FINGERPRINT.startsWith("HONOR//HNPTP:17/");
++            }
 +        }
 +
 +        @Override
@@ -9928,16 +10238,18 @@ index 0000000..95c4a15
 +}
 diff --git a/app/src/main/res/layout/activity_euicc_manage.xml b/app/src/main/res/layout/activity_euicc_manage.xml
 new file mode 100644
-index 0000000..50225d0
+index 0000000..1d1ae7e
 --- /dev/null
 +++ b/app/src/main/res/layout/activity_euicc_manage.xml
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,11 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
 +    android:id="@+id/euicc_manage_root" android:orientation="vertical"
 +    android:layout_width="match_parent" android:layout_height="match_parent">
 +    <Button android:id="@+id/euicc_manage_n3" android:layout_width="match_parent"
 +        android:layout_height="wrap_content" android:text="@string/n3_open" />
++    <Button android:id="@+id/euicc_manage_profiles" android:layout_width="match_parent"
++        android:layout_height="wrap_content" android:text="@string/n3_open_profiles" />
 +    <androidx.fragment.app.FragmentContainerView android:id="@+id/euicc_manage_content"
 +        android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" />
 +</LinearLayout>
@@ -9972,14 +10284,31 @@ index 0000000..7c00673
 +            android:layout_height="wrap_content" android:paddingTop="12dp" />
 +    </LinearLayout>
 +</ScrollView>
-diff --git a/app/src/main/res/values/n3_strings.xml b/app/src/main/res/values/n3_strings.xml
+diff --git a/app/src/main/res/values/dada_profile_ids.xml b/app/src/main/res/values/dada_profile_ids.xml
 new file mode 100644
-index 0000000..9674f60
+index 0000000..81a0b23
 --- /dev/null
-+++ b/app/src/main/res/values/n3_strings.xml
-@@ -0,0 +1,22 @@
++++ b/app/src/main/res/values/dada_profile_ids.xml
+@@ -0,0 +1,10 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<resources>
++    <item type="id" name="dada_master" />
++    <item type="id" name="dada_route_state" />
++    <item type="id" name="dada_refresh" />
++    <item type="id" name="dada_profile_name" />
++    <item type="id" name="dada_profile_state" />
++    <item type="id" name="dada_profile_iccid" />
++    <item type="id" name="dada_profile_action" />
++</resources>
+diff --git a/app/src/main/res/values/n3_strings.xml b/app/src/main/res/values/n3_strings.xml
+new file mode 100644
+index 0000000..0772d7b
+--- /dev/null
++++ b/app/src/main/res/values/n3_strings.xml
+@@ -0,0 +1,23 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="n3_open_profiles">Manage eSIM profiles</string>
 +    <string name="n3_title">SIM 2 connection</string>
 +    <string name="n3_warning">Choose eSIM or Physical SIM 2. Switching briefly interrupts SIM 2 service but does not delete or disable your eSIM profiles. SIM 1 is unchanged. Wait for profile operations to finish and do not use other SIM switching controls at the same time.</string>
 +    <string name="n3_open">Route choice (pSIM2 / eSIM) — N3</string>
@@ -11768,12 +12097,6 @@ index 91c572e..b93cdb7 100644
          }
      }
  }
-diff --git a/libs/lpac-jni/src/main/jni/lpac b/libs/lpac-jni/src/main/jni/lpac
---- a/libs/lpac-jni/src/main/jni/lpac
-+++ b/libs/lpac-jni/src/main/jni/lpac
-@@ -1 +1 @@
--Subproject commit 50cdf15ab40942b00f8819a1c2ca19997f1a6d34
-+Subproject commit 50cdf15ab40942b00f8819a1c2ca19997f1a6d34-dirty
 diff --git a/libs/lpac-jni/src/main/jni/lpac-jni.mk b/libs/lpac-jni/src/main/jni/lpac-jni.mk
 index 98e5cd2..390b012 100644
 --- a/libs/lpac-jni/src/main/jni/lpac-jni.mk

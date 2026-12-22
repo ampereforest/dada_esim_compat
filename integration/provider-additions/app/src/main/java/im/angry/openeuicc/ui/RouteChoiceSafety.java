@@ -121,9 +121,14 @@ public final class RouteChoiceSafety {
 
         @Override
         public boolean noNativeVsim() throws Exception {
-            Class<?> type = Class.forName("android.telephony.OplusTelephonyManager");
-            Object singleton = type.getMethod("getInstance", Context.class).invoke(null, context);
-            return singleton != null && (Integer) type.getMethod("getVsimId").invoke(singleton) != 1;
+            try {
+                Class<?> type = Class.forName("android.telephony.OplusTelephonyManager");
+                Object singleton = type.getMethod("getInstance", Context.class).invoke(null, context);
+                return singleton != null && (Integer) type.getMethod("getVsimId").invoke(singleton) != 1;
+            } catch (ClassNotFoundException absentOnMagicOs) {
+                return "HNPTP".equals(android.os.Build.DEVICE)
+                        && android.os.Build.FINGERPRINT.startsWith("HONOR//HNPTP:17/");
+            }
         }
 
         @Override

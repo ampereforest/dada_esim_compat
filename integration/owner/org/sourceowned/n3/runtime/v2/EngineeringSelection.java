@@ -61,16 +61,27 @@ public final class EngineeringSelection {
                 if (before.choice == Model.Choice.DUAL_ESIM && targetChoice == Model.Choice.PHYSICAL_SIM_2) {
                     // Detach eUICC port 0 back to physical SIM 1 before hardware-muxing slot 1 off eUICC.
                     Model.FullMap singleEsim = Model.FullMap.forChoice(Model.Choice.ESIM);
+                    owner.persist("SUBMITTED", request.destination, token);
                     Submission detach = owner.submitMap(singleEsim);
-                    if (detach == Submission.ACCEPTED && owner.verify(1)) {
-                        preModem = singleEsim;
+                    result.admitted = detach != Submission.NOT_STARTED;
+                    result.mapAck = detach.name();
+                    if (detach != Submission.ACCEPTED || !owner.verify(1)) {
+                        owner.persist("READBACK_PENDING", request.destination, token);
+                        result.status = "PENDING_DUAL_DETACH_READBACK";
+                        return result;
                     }
+                    preModem = singleEsim;
                 }
-                Submission modem = owner.modem(request.destination);
-                result.modemAck = modem.name(); result.admitted = modem != Submission.NOT_STARTED;
+                // The hardware mux has only physical and eUICC destinations. The
+                // framework mapping, not a second vendor selector, controls MEP.
+                int hardwareDestination = targetChoice == Model.Choice.PHYSICAL_SIM_2 ? 0 : 1;
+                Submission modem = owner.modem(hardwareDestination);
+                result.modemAck = modem.name(); result.admitted |= modem != Submission.NOT_STARTED;
                 if (modem != Submission.ACCEPTED) {
-                    owner.persist(modem == Submission.NOT_STARTED ? "FAILED" : "AMBIGUOUS", request.destination, token);
-                    result.status = modem == Submission.NOT_STARTED ? "FAILED_NOT_STARTED" : "PENDING_MODEM_NOT_PROVEN_COMPLETE"; return result;
+                    boolean noMutation = modem == Submission.NOT_STARTED && !result.admitted;
+                    owner.persist(noMutation ? "FAILED" : "AMBIGUOUS", request.destination, token);
+                    result.status = noMutation ? "FAILED_NOT_STARTED" : "PENDING_MODEM_NOT_PROVEN_COMPLETE";
+                    return result;
                 }
                 owner.persist("SUBMITTED", request.destination, token);
                 // SIM state can transiently become UNKNOWN after the modem switches. Finish the
@@ -88,7 +99,11 @@ public final class EngineeringSelection {
                 }
                 if (afterModem.equals(destination)) result.mapAck = "MATCH_NO_WRITE";
                 else {
-                    if (!afterModem.equals(preModem) && !afterModem.equals(before)) {
+                    boolean expectedSingleIntermediate = targetChoice == Model.Choice.DUAL_ESIM
+                            && before.choice == Model.Choice.PHYSICAL_SIM_2
+                            && afterModem.choice == Model.Choice.ESIM;
+                    if (!afterModem.equals(preModem) && !afterModem.equals(before)
+                            && !expectedSingleIntermediate) {
                         result.status = "CHANGED_BEFORE_MAP_PENDING"; return result;
                     }
                     result.mapAck = owner.submitMap(destination).name();

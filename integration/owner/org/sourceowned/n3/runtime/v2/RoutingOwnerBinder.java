@@ -74,7 +74,7 @@ public final class RoutingOwnerBinder extends Binder {
                                     }
                                 }
                                 if (cleared) {
-                                    android.util.Log.i("N3OwnerLifecycle", "Provider endpoint died; scheduling re-offer");
+                                    AndroidCallerPackages.slogI("Provider endpoint died; scheduling re-offer");
                                     Runnable cb = onProviderDied;
                                     if (cb != null) cb.run();
                                 }
@@ -83,9 +83,20 @@ public final class RoutingOwnerBinder extends Binder {
                             providerEndpoint = endpoint;
                             providerDeath = death;
                         }
+                        AndroidCallerPackages.slogI("handoff code=7 CONNECTED uid=" + uid);
+                    } catch (Throwable err) {
+                        AndroidCallerPackages.slogE("handoff code=7 failed uid=" + uid, err);
+                        throw err;
                     } finally { send.recycle(); response.recycle(); Binder.restoreCallingIdentity(identity); }
                     result = new Bundle(); result.putString("status", "CONNECTED");
-                } else if (code == Protocol.GET_STATUS) { end(data); result = read(); }
+                } else if (code == Protocol.GET_STATUS) {
+                    end(data);
+                    result = read();
+                    AndroidCallerPackages.slogI("GET_STATUS status=" + result.getString("status")
+                            + " map=" + result.getString("framework_map_status")
+                            + " card=" + result.getString("framework_card_status")
+                            + " slots=" + result.getString("framework_slots_status"));
+                }
                 else if (code == Protocol.BEGIN_LPA) {
                     IBinder lifetime = data.readStrongBinder(); end(data);
                     result = beginLpa(uid, lifetime);

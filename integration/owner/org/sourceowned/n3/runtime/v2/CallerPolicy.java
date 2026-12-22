@@ -9,7 +9,7 @@ import org.sourceowned.n3.runtime.v2.core.Model;
 /** Identity comes from Binder, facts from PackageManager, never a parcel or supplied UID. */
 public final class CallerPolicy implements Contracts.Auth {
     public static final String PACKAGE = "im.angry.openeuicc";
-    public static final String CERT_SHA256 = "879b92491d4b8623227a06e6f4dc63bbd298cd3ad91b3a1ca25d849da24bb3c0";
+    public static final String CERT_SHA256 = "638883bc00e49f50d6319bdd61684ad90f468fe383023e352b67ca22558a4942";
     public interface Identity { int callingUid(); }
     public interface Packages { Facts inspect(int uid) throws Exception; }
     public static final class Facts {
@@ -59,18 +59,32 @@ public final class CallerPolicy implements Contracts.Auth {
     }
     private Model.Digest authenticate(int uid) throws Contracts.AuthFailure {
         // Primary-user application only. root/system/shell are not product-provider identities.
-        if (uid < 10000 || uid >= 100000) throw new Contracts.AuthFailure();
+        if (uid < 10000 || uid >= 100000) {
+            AndroidCallerPackages.slogW("auth deny: uid out of range=" + uid);
+            throw new Contracts.AuthFailure();
+        }
         try {
             Facts facts = packages.inspect(uid);
             if (facts == null || facts.uid != uid || !PACKAGE.equals(facts.packageName)
                     || !CERT_SHA256.equals(facts.certificate) || !facts.soleUid || !facts.privileged
                     || !facts.enabled || !facts.permissions || facts.sourcePath == null
                     || !facts.sourcePath.startsWith("/product/priv-app/")
-                    || facts.sourcePath.contains("/../")) throw new Contracts.AuthFailure();
+                    || facts.sourcePath.contains("/../")) {
+                AndroidCallerPackages.slogW("auth deny: facts=" + (facts != null)
+                        + (facts == null ? "" : " uid=" + facts.uid + " pkg=" + facts.packageName
+                        + " certMatch=" + CERT_SHA256.equals(facts.certificate)
+                        + " sole=" + facts.soleUid + " priv=" + facts.privileged
+                        + " en=" + facts.enabled + " perms=" + facts.permissions
+                        + " src=" + facts.sourcePath));
+                throw new Contracts.AuthFailure();
+            }
             return Model.Digest.ofSha256(Model.DigestKind.PRINCIPAL, MessageDigest.getInstance("SHA-256")
                     .digest((PACKAGE + "\n" + CERT_SHA256 + "\n" + uid).getBytes(StandardCharsets.UTF_8)));
         } catch (Contracts.AuthFailure denied) { throw denied; }
-        catch (Exception unavailable) { throw new Contracts.AuthFailure(); }
+        catch (Exception unavailable) {
+            AndroidCallerPackages.slogE("auth deny: inspect exception uid=" + uid, unavailable);
+            throw new Contracts.AuthFailure();
+        }
     }
     @Override public Contracts.Permit authorize(Contracts.AccessRequest request) throws Contracts.AuthFailure {
         Invocation invocation = active.get();

@@ -1,0 +1,3359 @@
+diff --git a/euicc/base64.c b/euicc/base64.c
+index ffbef35..dbe9897 100644
+--- a/euicc/base64.c
++++ b/euicc/base64.c
+@@ -1,6 +1,8 @@
+ #include "base64.h"
+ 
+ #include <string.h>
++#include <stdlib.h>
++#include <limits.h>
+ 
+ static const char basis_64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+ 
+@@ -69,6 +71,46 @@ int euicc_base64_decode(unsigned char *bufplain, const char *bufcoded) {
+     return nbytesdecoded;
+ }
+ 
++int euicc_base64_validate(const char *encoded, uint32_t *decoded_length) {
++    if (decoded_length == NULL) return -1;
++    *decoded_length = 0;
++    if (encoded == NULL) return -1;
++    // Protocol inputs/outputs share the bounded native response limit; never allocate a
++    // huge decoded prefix from an unbounded JSON/activation payload.
++    const size_t max_encoded = ((32U * 1024 * 1024 + 2) / 3) * 4;
++    size_t count = strnlen(encoded, max_encoded + 1);
++    if (count > max_encoded || count % 4 != 0) return -1;
++    size_t padding = 0;
++    if (count != 0 && encoded[count - 1] == '=') padding++;
++    if (count > 1 && encoded[count - 2] == '=') padding++;
++    if (count / 4 * 3 - padding > 32U * 1024 * 1024) return -1;
++    for (size_t i = 0; i < count - padding; i++) {
++        if (pr2six[(unsigned char) encoded[i]] > 63) return -1;
++    }
++    if ((padding == 1 && (pr2six[(unsigned char) encoded[count - 2]] & 3) != 0) ||
++        (padding == 2 && (pr2six[(unsigned char) encoded[count - 3]] & 15) != 0)) return -1;
++    *decoded_length = count / 4 * 3 - padding;
++    return 0;
++}
++
++int euicc_base64_decode_alloc(uint8_t **buffer, uint32_t *length, const char *encoded) {
++    if (buffer == NULL || length == NULL) return -1;
++    *buffer = NULL;
++    *length = 0;
++    uint32_t expected = 0;
++    if (euicc_base64_validate(encoded, &expected)) return -1;
++    uint8_t *decoded = malloc(euicc_base64_decode_len(encoded));
++    if (decoded == NULL) return -1;
++    int decoded_length = euicc_base64_decode(decoded, encoded);
++    if (decoded_length < 0 || (uint32_t) decoded_length != expected) {
++        free(decoded);
++        return -1;
++    }
++    *buffer = decoded;
++    *length = decoded_length;
++    return 0;
++}
++
+ int euicc_base64_encode_len(int len) { return ((len + 2) / 3 * 4) + 1; }
+ 
+ int euicc_base64_encode(char *encoded, const unsigned char *string, int len) {
+diff --git a/euicc/base64.h b/euicc/base64.h
+index ebbc6c1..0c057f7 100644
+--- a/euicc/base64.h
++++ b/euicc/base64.h
+@@ -1,6 +1,11 @@
+ #pragma once
+ 
++#include <stdint.h>
++
+ int euicc_base64_decode_len(const char *bufcoded);
+ int euicc_base64_decode(unsigned char *bufplain, const char *bufcoded);
++int euicc_base64_validate(const char *encoded, uint32_t *decoded_length);
++// Complete, canonical RFC4648 input. Failure never returns a decoded prefix.
++int euicc_base64_decode_alloc(uint8_t **buffer, uint32_t *length, const char *encoded);
+ int euicc_base64_encode_len(int len);
+ int euicc_base64_encode(char *encoded, const unsigned char *string, int len);
+diff --git a/euicc/derutil.c b/euicc/derutil.c
+index 75e8fc5..a423e41 100644
+--- a/euicc/derutil.c
++++ b/euicc/derutil.c
+@@ -2,6 +2,7 @@
+ 
+ #include <stdlib.h>
+ #include <string.h>
++#include <limits.h>
+ 
+ int euicc_derutil_unpack_first(struct euicc_derutil_node *result, const uint8_t *buffer, uint32_t buffer_len) {
+     const uint8_t *cptr;
+@@ -10,9 +11,10 @@ int euicc_derutil_unpack_first(struct euicc_derutil_node *result, const uint8_t
+     cptr = buffer;
+     rlen = buffer_len;
+ 
++    if (result == NULL) return -1;
+     memset(result, 0x00, sizeof(struct euicc_derutil_node));
+ 
+-    if (rlen < 1) {
++    if (buffer == NULL || rlen < 1) {
+         return -1;
+     }
+ 
+@@ -24,6 +26,10 @@ int euicc_derutil_unpack_first(struct euicc_derutil_node *result, const uint8_t
+         if (rlen < 1) {
+             return -1;
+         }
++        // Tags are represented by uint16_t here; do not accept truncated tags.
++        if ((*cptr & 0x80) || *cptr < 0x1F) {
++            return -1;
++        }
+         result->tag = (result->tag << 8) | *cptr;
+         cptr++;
+         rlen--;
+@@ -39,7 +45,8 @@ int euicc_derutil_unpack_first(struct euicc_derutil_node *result, const uint8_t
+ 
+     if (result->length & 0x80) {
+         uint8_t lengthlen = result->length & 0x7F;
+-        if (rlen < lengthlen) {
++        // DER has no indefinite lengths, and length is a uint32_t.
++        if (lengthlen == 0 || lengthlen > sizeof(result->length) || rlen < lengthlen || *cptr == 0) {
+             return -1;
+         }
+ 
+@@ -49,6 +56,9 @@ int euicc_derutil_unpack_first(struct euicc_derutil_node *result, const uint8_t
+             cptr++;
+             rlen--;
+         }
++        if (result->length < 0x80) {
++            return -1;
++        }
+     }
+ 
+     if (rlen < result->length) {
+@@ -63,31 +73,54 @@ int euicc_derutil_unpack_first(struct euicc_derutil_node *result, const uint8_t
+     return 0;
+ }
+ 
++int euicc_derutil_unpack_single(struct euicc_derutil_node *result, uint16_t tag, const uint8_t *buffer, uint32_t buffer_len) {
++    return euicc_derutil_unpack_first(result, buffer, buffer_len) || result->tag != tag ||
++        result->self.length != buffer_len ? -1 : 0;
++}
++
+ int euicc_derutil_unpack_next(struct euicc_derutil_node *result, struct euicc_derutil_node *prev, const uint8_t *buffer,
+                               uint32_t buffer_len) {
+     const uint8_t *cptr;
+     uint32_t rlen;
+ 
+-    cptr = prev->self.ptr + prev->self.length;
+-    rlen = buffer_len - (cptr - buffer);
++    if (result == NULL || prev == NULL || buffer == NULL) return -1;
++    // Validate the previous node before computing a remaining unsigned length.
++    uintptr_t start = (uintptr_t)buffer;
++    uintptr_t previous = (uintptr_t)prev->self.ptr;
++    if (previous < start || previous - start > buffer_len ||
++        prev->self.length > buffer_len - (previous - start)) {
++        return -1;
++    }
++    uint32_t offset = (uint32_t)(previous - start) + prev->self.length;
++    if (offset == buffer_len) {
++        return -1;
++    }
++    cptr = buffer + offset;
++    rlen = buffer_len - offset;
+ 
+     return euicc_derutil_unpack_first(result, cptr, rlen);
+ }
+ 
+ int euicc_derutil_unpack_find_alias_tags(struct euicc_derutil_node *result, const uint16_t *tags, uint32_t tags_count,
+                                          const uint8_t *buffer, uint32_t buffer_len) {
+-    result->self.ptr = buffer;
+-    result->self.length = 0;
+-
+-    while (euicc_derutil_unpack_next(result, result, buffer, buffer_len) == 0) {
++    if (result == NULL || tags == NULL || tags_count == 0 || buffer == NULL) return -1;
++    struct euicc_derutil_node node, match = {0};
++    int found = 0;
++    memset(result, 0, sizeof(*result));
++    for (uint32_t offset = 0; offset < buffer_len; offset += node.self.length) {
++        if (euicc_derutil_unpack_first(&node, buffer + offset, buffer_len - offset)) return -1;
+         for (uint32_t i = 0; i < tags_count; i++) {
+-            if (result->tag == tags[i]) {
+-                return 0;
++            if (node.tag == tags[i]) {
++                if (found) return -1;
++                match = node;
++                found = 1;
++                break;
+             }
+         }
+     }
+-
+-    return -1;
++    if (!found) return -1;
++    *result = match;
++    return 0;
+ }
+ 
+ int euicc_derutil_unpack_find_tag(struct euicc_derutil_node *result, uint16_t tag, const uint8_t *buffer,
+@@ -245,14 +278,57 @@ int euicc_derutil_pack_alloc(uint8_t **buffer, uint32_t *buffer_len, struct euic
+ }
+ 
+ long euicc_derutil_convert_bin2long(const uint8_t *buffer, uint32_t buffer_len) {
+-    long result = 0;
++    if (buffer == NULL || buffer_len == 0 || buffer_len > sizeof(long)) return -1;
++    unsigned long result = 0;
+     for (uint32_t i = 0; i < buffer_len; i++) {
+         result = (result << 8) | buffer[i];
+     }
+-    return result;
++    return result <= LONG_MAX ? (long) result : -1;
++}
++
++long euicc_derutil_convert_integer2long(const uint8_t *buffer, uint32_t buffer_len) {
++    if (buffer == NULL || buffer_len == 0 || (buffer[0] & 0x80) ||
++        (buffer_len > 1 && buffer[0] == 0 && !(buffer[1] & 0x80))) return -1;
++    return euicc_derutil_convert_bin2long(buffer, buffer_len);
++}
++
++int euicc_derutil_validate_utf8(const uint8_t *buffer, uint32_t buffer_len, uint32_t max_characters) {
++    if (buffer == NULL && buffer_len != 0) return -1;
++    uint32_t characters = 0;
++    for (uint32_t i = 0; i < buffer_len;) {
++        uint8_t first = buffer[i++];
++        uint32_t value, minimum;
++        unsigned remaining;
++        if (first >= 1 && first < 0x80) { value = first; minimum = 0; remaining = 0; }
++        else if (first >= 0xC2 && first <= 0xDF) { value = first & 0x1F; minimum = 0x80; remaining = 1; }
++        else if (first >= 0xE0 && first <= 0xEF) { value = first & 0x0F; minimum = 0x800; remaining = 2; }
++        else if (first >= 0xF0 && first <= 0xF4) { value = first & 7; minimum = 0x10000; remaining = 3; }
++        else return -1;
++        if (remaining > buffer_len - i) return -1;
++        while (remaining--) {
++            uint8_t next = buffer[i++];
++            if ((next & 0xC0) != 0x80) return -1;
++            value = (value << 6) | (next & 0x3F);
++        }
++        if (value < minimum || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) ||
++            ++characters > max_characters) return -1;
++    }
++    return 0;
++}
++
++int euicc_derutil_validate_oid(const uint8_t *buffer, uint32_t buffer_len) {
++    if (buffer == NULL || buffer_len == 0) return -1;
++    int at_start = 1;
++    for (uint32_t i = 0; i < buffer_len; i++) {
++        // Each base-128 subidentifier must be minimal and complete, including the first.
++        if (at_start && buffer[i] == 0x80) return -1;
++        at_start = !(buffer[i] & 0x80);
++    }
++    return at_start ? 0 : -1;
+ }
+ 
+ int euicc_derutil_convert_long2bin(uint8_t *buffer, uint32_t *buffer_len, long value) {
++    if (buffer == NULL || buffer_len == NULL || value < 0) return -1;
+     uint8_t required_len = 1;
+ 
+     for (size_t i = 1; i < sizeof(value); i++) {
+@@ -323,11 +399,14 @@ int euicc_derutil_convert_bin2bits_str(const char ***output, const uint8_t *buff
+     int flags_reg;
+     int flags_count = 0;
+     const char **wptr;
+-    char unused;
++    unsigned unused;
+ 
++    if (output == NULL) return -1;
+     *output = NULL;
+ 
+-    if (buffer_len < 1) {
++    if (buffer == NULL || desc == NULL || buffer_len < 1 || buffer[0] > 7 ||
++        (buffer_len == 1 && buffer[0] != 0) ||
++        (buffer_len > 1 && (buffer[buffer_len - 1] & ((1U << buffer[0]) - 1)) != 0)) {
+         return -1;
+     }
+ 
+diff --git a/euicc/derutil.h b/euicc/derutil.h
+index ddd1084..9091a12 100644
+--- a/euicc/derutil.h
++++ b/euicc/derutil.h
+@@ -19,6 +19,7 @@ struct euicc_derutil_node {
+ };
+ 
+ int euicc_derutil_unpack_first(struct euicc_derutil_node *result, const uint8_t *buffer, uint32_t buffer_len);
++int euicc_derutil_unpack_single(struct euicc_derutil_node *result, uint16_t tag, const uint8_t *buffer, uint32_t buffer_len);
+ int euicc_derutil_unpack_next(struct euicc_derutil_node *result, struct euicc_derutil_node *prev, const uint8_t *buffer,
+                               uint32_t buffer_len);
+ int euicc_derutil_unpack_find_alias_tags(struct euicc_derutil_node *result, const uint16_t *tags, uint32_t tags_count,
+@@ -29,7 +30,13 @@ int euicc_derutil_unpack_find_tag(struct euicc_derutil_node *result, uint16_t ta
+ int euicc_derutil_pack(uint8_t *buffer, uint32_t *buffer_len, struct euicc_derutil_node *node);
+ int euicc_derutil_pack_alloc(uint8_t **buffer, uint32_t *buffer_len, struct euicc_derutil_node *node);
+ 
++// Raw, unsigned big-endian bytes (e.g. ETSI card-resource OCTET STRING fields).
+ long euicc_derutil_convert_bin2long(const uint8_t *buffer, uint32_t buffer_len);
++// Nonnegative, canonical DER INTEGER. BOOLEAN and raw byte strings are not INTEGERs.
++long euicc_derutil_convert_integer2long(const uint8_t *buffer, uint32_t buffer_len);
++// Validate representable UTF-8 (without embedded NUL), including the ASN.1 character limit.
++int euicc_derutil_validate_utf8(const uint8_t *buffer, uint32_t buffer_len, uint32_t max_characters);
++int euicc_derutil_validate_oid(const uint8_t *buffer, uint32_t buffer_len);
+ int euicc_derutil_convert_long2bin(uint8_t *buffer, uint32_t *buffer_len, long value);
+ int euicc_derutil_convert_bits2bin(uint8_t *buffer, uint32_t buffer_len, const uint32_t *bits, uint32_t bits_count);
+ int euicc_derutil_convert_bits2bin_alloc(uint8_t **buffer, uint32_t *buffer_len, const uint32_t *bits,
+diff --git a/euicc/es10a.c b/euicc/es10a.c
+index a0ee424..0e1abac 100644
+--- a/euicc/es10a.c
++++ b/euicc/es10a.c
+@@ -100,7 +100,8 @@ int es10a_set_default_dp_address(struct euicc_ctx *ctx, const char *smdp) {
+         goto err;
+     }
+ 
+-    fret = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
++    if (tmpnode.length != 1 || tmpnode.value[0] > 127) goto err;
++    fret = tmpnode.value[0];
+ 
+     goto exit;
+ 
+diff --git a/euicc/es10b.c b/euicc/es10b.c
+index f4b86f6..0303a2a 100644
+--- a/euicc/es10b.c
++++ b/euicc/es10b.c
+@@ -5,11 +5,166 @@
+ #include "derutil.h"
+ #include "hexutil.h"
+ #include "sha256.h"
++#include "es10c_ex.h"
+ 
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+ 
++static int transaction_matches(const struct euicc_ctx *ctx, const struct euicc_derutil_node *node) {
++    if (node->length == 0 || node->length > 16) return 0;
++    // Stored notifications need structural validation, not association with a new download.
++    if (ctx == NULL) return 1;
++    if (ctx->http._internal.transaction_id_bin != NULL &&
++        (node->length != ctx->http._internal.transaction_id_bin_len ||
++         memcmp(node->value, ctx->http._internal.transaction_id_bin, node->length))) return 0;
++    if (ctx->http._internal.transaction_id_http != NULL) {
++        uint8_t transaction[16];
++        int length = euicc_hexutil_hex2bin(transaction, sizeof(transaction), ctx->http._internal.transaction_id_http);
++        if (length <= 0 || (uint32_t) length != node->length || memcmp(transaction, node->value, node->length)) return 0;
++    }
++    return 1;
++}
++
++// ASN.1 SEQUENCE order matters. Unknown extensions must still be complete TLVs, and
++// cannot repeat a known field. Certificate/signature verification remains on the card/server.
++static int required_fields(const struct euicc_derutil_node *parent, const uint16_t *tags, unsigned count,
++                           struct euicc_derutil_node *fields) {
++    uint32_t offset = 0;
++    struct euicc_derutil_node field;
++    for (unsigned i = 0; i < count; i++) {
++        if (euicc_derutil_unpack_first(&fields[i], parent->value + offset, parent->length - offset) ||
++            fields[i].tag != tags[i]) return -1;
++        offset += fields[i].self.length;
++    }
++    while (offset < parent->length) {
++        if (euicc_derutil_unpack_first(&field, parent->value + offset, parent->length - offset)) return -1;
++        for (unsigned i = 0; i < count; i++) if (field.tag == tags[i]) return -1;
++        offset += field.self.length;
++    }
++    return 0;
++}
++
++static int same_value(const struct euicc_derutil_node *a, const struct euicc_derutil_node *b) {
++    return a->length == b->length && !memcmp(a->value, b->value, a->length);
++}
++
++static int validate_der_tree(const uint8_t *buffer, uint32_t length, unsigned depth, unsigned *nodes) {
++    if (depth > 24) return -1;
++    struct euicc_derutil_node field;
++    for (uint32_t offset = 0; offset < length; offset += field.self.length) {
++        if (++*nodes > 65536 || euicc_derutil_unpack_first(&field, buffer + offset, length - offset) || field.tag == 0) return -1;
++        uint8_t first_tag = field.tag > 0xFF ? field.tag >> 8 : field.tag;
++        if ((first_tag & 0x20) && validate_der_tree(field.value, field.length, depth + 1, nodes)) return -1;
++        if (field.tag == 0x06 && euicc_derutil_validate_oid(field.value, field.length)) return -1;
++        if (field.tag == 0x01 && (field.length != 1 || (field.value[0] != 0 && field.value[0] != 0xFF))) return -1;
++        if (field.tag == 0x03 && (field.length == 0 || field.value[0] > 7 ||
++            (field.length == 1 && field.value[0] != 0) ||
++            (field.length > 1 && (field.value[field.length - 1] & ((1U << field.value[0]) - 1)) != 0))) return -1;
++        if (field.tag == 0x05 && field.length != 0) return -1;
++    }
++    return 0;
++}
++
++static int validate_certificate(const struct euicc_derutil_node *certificate) {
++    struct euicc_derutil_node fields[3], oid;
++    unsigned nodes = 0;
++    if (certificate->tag != 0x30 || required_fields(certificate, (uint16_t[]){0x30, 0x30, 0x03}, 3, fields) ||
++        fields[0].length == 0 || fields[2].length < 2 || fields[2].value[0] != 0 ||
++        fields[0].self.length + fields[1].self.length + fields[2].self.length != certificate->length ||
++        euicc_derutil_unpack_first(&oid, fields[1].value, fields[1].length) || oid.tag != 0x06 ||
++        validate_der_tree(certificate->value, certificate->length, 0, &nodes)) return -1;
++    return 0;
++}
++
++static int validate_key_list(const struct euicc_derutil_node *list) {
++    struct euicc_derutil_node field;
++    for (uint32_t offset = 0; offset < list->length; offset += field.self.length) {
++        if (euicc_derutil_unpack_first(&field, list->value + offset, list->length - offset) ||
++            field.tag != 0x04 || field.length == 0) return -1;
++    }
++    return 0;
++}
++
++static int validate_info1(const struct euicc_derutil_node *info) {
++    struct euicc_derutil_node fields[3];
++    return required_fields(info, (uint16_t[]){0x82, 0xA9, 0xAA}, 3, fields) || fields[0].length != 3 ||
++        validate_key_list(&fields[1]) || validate_key_list(&fields[2]) ? -1 : 0;
++}
++
++static int validate_signed2_input(const struct euicc_ctx *ctx, const struct euicc_derutil_node *signed2,
++                                  struct euicc_derutil_node *fields) {
++    struct euicc_derutil_node optional;
++    if (required_fields(signed2, (uint16_t[]){0x80, 0x01}, 2, fields) || !transaction_matches(ctx, &fields[0]) ||
++        fields[1].length != 1 || (fields[1].value[0] != 0 && fields[1].value[0] != 0xFF)) return -1;
++    unsigned seen = 0;
++    for (uint32_t offset = fields[0].self.length + fields[1].self.length; offset < signed2->length; offset += optional.self.length) {
++        if (euicc_derutil_unpack_first(&optional, signed2->value + offset, signed2->length - offset)) return -1;
++        if (optional.tag == 0x5F49 && (seen++ || optional.length == 0)) return -1;
++    }
++    return 0;
++}
++
++static int validate_signed1_input(const struct euicc_ctx *ctx, const struct euicc_derutil_node *signed1,
++                                  struct euicc_derutil_node *fields) {
++    if (required_fields(signed1, (uint16_t[]){0x80, 0x81, 0x83, 0x84}, 4, fields) ||
++        !transaction_matches(ctx, &fields[0]) || fields[1].length != 16 || fields[3].length != 16 ||
++        fields[2].length == 0 || fields[2].length > 253 ||
++        euicc_derutil_validate_utf8(fields[2].value, fields[2].length, 253)) return -1;
++    return 0;
++}
++
++static int validate_authenticate_response(const struct euicc_derutil_node *root,
++                                         const struct euicc_derutil_node *server_fields,
++                                         const struct euicc_derutil_node *ctx_params) {
++    struct euicc_derutil_node choice, fields[4], signed_fields[5];
++    struct es10c_ex_euiccinfo2 info = {0};
++    int result = -1;
++    if (euicc_derutil_unpack_first(&choice, root->value, root->length) || choice.self.length != root->length) return -1;
++    // A1/INTEGER is a card failure, not a response to forward as successful authentication.
++    if (choice.tag != 0xA0 || required_fields(&choice, (uint16_t[]){0x30, 0x5F37, 0x30, 0x30}, 4, fields) ||
++        fields[1].length == 0 || validate_certificate(&fields[2]) || validate_certificate(&fields[3]) ||
++        required_fields(&fields[0], (uint16_t[]){0x80, 0x83, 0x84, 0xBF22, 0xA0}, 5, signed_fields) ||
++        !same_value(&signed_fields[0], &server_fields[0]) ||
++        !same_value(&signed_fields[1], &server_fields[2]) || !same_value(&signed_fields[2], &server_fields[3]) ||
++        !same_value(&signed_fields[4], ctx_params)) return -1;
++    if (es10c_ex_parse_euiccinfo2(signed_fields[3].self.ptr, signed_fields[3].self.length, &info) == 0) result = 0;
++    es10c_ex_euiccinfo2_free(&info);
++    return result;
++}
++
++static int validate_prepare_response(const struct euicc_derutil_node *root, const uint8_t *transaction, uint32_t length,
++                                     const uint8_t *hash_cc) {
++    struct euicc_derutil_node choice, fields[2], signed_fields[2], optional;
++    if (euicc_derutil_unpack_first(&choice, root->value, root->length) || choice.self.length != root->length ||
++        choice.tag != 0xA0 || required_fields(&choice, (uint16_t[]){0x30, 0x5F37}, 2, fields) || fields[1].length == 0 ||
++        required_fields(&fields[0], (uint16_t[]){0x80, 0x5F49}, 2, signed_fields) || signed_fields[1].length == 0 ||
++        signed_fields[0].length != length || memcmp(signed_fields[0].value, transaction, length)) return -1;
++    int seen_hash = 0;
++    uint32_t offset = signed_fields[0].self.length + signed_fields[1].self.length;
++    for (; offset < fields[0].length; offset += optional.self.length) {
++        if (euicc_derutil_unpack_first(&optional, fields[0].value + offset, fields[0].length - offset)) return -1;
++        if (optional.tag == 0x04) {
++            if (seen_hash++ || optional.length != 32 || (hash_cc != NULL && memcmp(optional.value, hash_cc, 32))) return -1;
++        }
++    }
++    return 0;
++}
++
++static int valid_cancel_reason(long reason) { return (reason >= 0 && reason <= 5) || reason == 127; }
++
++static int validate_cancel_response(const struct euicc_derutil_node *root, const struct es10b_cancel_session_param *param) {
++    struct euicc_derutil_node choice, fields[2], signed_fields[3];
++    if (euicc_derutil_unpack_first(&choice, root->value, root->length) || choice.self.length != root->length ||
++        choice.tag != 0xA0 || required_fields(&choice, (uint16_t[]){0x30, 0x5F37}, 2, fields) || fields[1].length == 0 ||
++        required_fields(&fields[0], (uint16_t[]){0x80, 0x81, 0x82}, 3, signed_fields) ||
++        signed_fields[0].length != param->transactionIdLen ||
++        memcmp(signed_fields[0].value, param->transactionId, param->transactionIdLen) ||
++        euicc_derutil_validate_oid(signed_fields[1].value, signed_fields[1].length) ||
++        euicc_derutil_convert_integer2long(signed_fields[2].value, signed_fields[2].length) != param->reason) return -1;
++    return 0;
++}
++
+ int es10b_prepare_download_r(struct euicc_ctx *ctx, char **b64_PrepareDownloadResponse,
+                              struct es10b_prepare_download_param *param,
+                              struct es10b_prepare_download_param_user *param_user) {
+@@ -21,12 +176,16 @@ int es10b_prepare_download_r(struct euicc_ctx *ctx, char **b64_PrepareDownloadRe
+ 
+     EUICC_SHA256_CTX sha256ctx;
+     uint8_t hashCC[SHA256_BLOCK_SIZE];
++    uint8_t transaction[16];
++    uint32_t transaction_length = 0;
+ 
+     uint8_t *smdpSigned2 = NULL, *smdpSignature2 = NULL, *smdpCertificate = NULL;
+-    int smdpSigned2_len, smdpSignature2_len, smdpCertificate_len;
++    uint32_t smdpSigned2_len, smdpSignature2_len, smdpCertificate_len;
+     struct euicc_derutil_node n_request, n_smdpSigned2, n_smdpSignature2, n_smdpCertificate, n_hashCc, n_transactionId,
+         n_ccRequiredFlag;
++    struct euicc_derutil_node signed_fields[2];
+ 
++    if (ctx == NULL || b64_PrepareDownloadResponse == NULL || param == NULL || param_user == NULL) return -1;
+     *b64_PrepareDownloadResponse = NULL;
+ 
+     memset(&n_request, 0, sizeof(n_request));
+@@ -35,58 +194,40 @@ int es10b_prepare_download_r(struct euicc_ctx *ctx, char **b64_PrepareDownloadRe
+     memset(&n_smdpCertificate, 0, sizeof(n_smdpCertificate));
+     memset(&n_hashCc, 0, sizeof(n_hashCc));
+ 
+-    smdpSigned2 = malloc(euicc_base64_decode_len(param->b64_smdpSigned2));
+-    if (!smdpSigned2) {
+-        goto err;
+-    }
+-
+-    smdpSignature2 = malloc(euicc_base64_decode_len(param->b64_smdpSignature2));
+-    if (!smdpSignature2) {
+-        goto err;
+-    }
+-
+-    smdpCertificate = malloc(euicc_base64_decode_len(param->b64_smdpCertificate));
+-    if (!smdpCertificate) {
++    if (euicc_base64_decode_alloc(&smdpSigned2, &smdpSigned2_len, param->b64_smdpSigned2) ||
++        euicc_base64_decode_alloc(&smdpSignature2, &smdpSignature2_len, param->b64_smdpSignature2) ||
++        euicc_base64_decode_alloc(&smdpCertificate, &smdpCertificate_len, param->b64_smdpCertificate)) {
+         goto err;
+     }
+ 
+-    if ((smdpSigned2_len = euicc_base64_decode(smdpSigned2, param->b64_smdpSigned2)) < 0) {
++    if (euicc_derutil_unpack_single(&n_smdpSigned2, 0x30, smdpSigned2, smdpSigned2_len) < 0) {
+         goto err;
+     }
+ 
+-    if ((smdpSignature2_len = euicc_base64_decode(smdpSignature2, param->b64_smdpSignature2)) < 0) {
++    if (euicc_derutil_unpack_single(&n_smdpSignature2, 0x5F37, smdpSignature2, smdpSignature2_len) < 0 || n_smdpSignature2.length == 0) {
+         goto err;
+     }
+ 
+-    if ((smdpCertificate_len = euicc_base64_decode(smdpCertificate, param->b64_smdpCertificate)) < 0) {
++    if (euicc_derutil_unpack_single(&n_smdpCertificate, 0x30, smdpCertificate, smdpCertificate_len) < 0 ||
++        validate_certificate(&n_smdpCertificate)) {
+         goto err;
+     }
+ 
+-    if (euicc_derutil_unpack_find_tag(&n_smdpSigned2, 0x30, smdpSigned2, smdpSigned2_len) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_smdpSignature2, 0x5F37, smdpSignature2, smdpSignature2_len) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_smdpCertificate, 0x30, smdpCertificate, smdpCertificate_len) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_transactionId, 0x80, n_smdpSigned2.value, n_smdpSigned2.length) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_ccRequiredFlag, 0x01, n_smdpSigned2.value, n_smdpSigned2.length) < 0) {
++    if (validate_signed2_input(ctx, &n_smdpSigned2, signed_fields)) {
+         goto err;
+     }
++    n_transactionId = signed_fields[0];
++    n_ccRequiredFlag = signed_fields[1];
++    transaction_length = n_transactionId.length;
++    memcpy(transaction, n_transactionId.value, transaction_length);
+ 
+     n_request.tag = 0xBF21;
+     n_request.pack.child = &n_smdpSigned2;
+     n_smdpSigned2.pack.next = &n_smdpSignature2;
+ 
+-    if (euicc_derutil_convert_bin2long(n_ccRequiredFlag.value, n_ccRequiredFlag.length)) {
++    // Signed2 uses DER BOOLEAN, not an unsigned card-resource value or INTEGER.
++    if (n_ccRequiredFlag.length != 1 || (n_ccRequiredFlag.value[0] != 0 && n_ccRequiredFlag.value[0] != 0xFF)) goto err;
++    if (n_ccRequiredFlag.value[0] == 0xFF) {
+         if ((!param_user->confirmationCode) || (strlen(param_user->confirmationCode) == 0)) {
+             goto err;
+         }
+@@ -124,7 +265,9 @@ int es10b_prepare_download_r(struct euicc_ctx *ctx, char **b64_PrepareDownloadRe
+     free(smdpCertificate);
+     smdpCertificate = NULL;
+ 
+-    if (es10x_command(ctx, &respbuf, &resplen, reqbuf, reqlen) < 0) {
++    if (es10x_command(ctx, &respbuf, &resplen, reqbuf, reqlen) < 0 ||
++        euicc_derutil_unpack_single(&n_request, 0xBF21, respbuf, resplen) ||
++        validate_prepare_response(&n_request, transaction, transaction_length, n_hashCc.length ? hashCC : NULL)) {
+         goto err;
+     }
+ 
+@@ -162,255 +305,303 @@ exit:
+     return fret;
+ }
+ 
+-static int es10b_load_bound_profile_package_tx(struct euicc_ctx *ctx,
+-                                               struct es10b_load_bound_profile_package_result *result,
+-                                               const uint8_t *reqbuf, int reqbuf_len) {
+-    int fret = 0;
+-    uint8_t *respbuf = NULL;
+-    unsigned resplen;
+-
+-    result->seqNumber = 0;
+-    result->bppCommandId = ES10B_BPP_COMMAND_ID_UNDEFINED;
+-    result->errorReason = ES10B_ERROR_REASON_UNDEFINED;
+-    result->iccid = NULL;
+-
+-    if (es10x_command(ctx, &respbuf, &resplen, reqbuf, reqbuf_len) < 0) {
+-        goto err;
+-    }
+-
+-    if (resplen > 0) {
+-        struct euicc_derutil_node tmpnode, n_notificationMetadata, n_sequenceNumber, n_iccid, n_finalResult;
+-
+-        if (euicc_derutil_unpack_find_tag(&tmpnode, 0xBF37, respbuf, resplen) < 0) // ProfileInstallationResult
+-        {
+-            goto err;
+-        }
+-
+-        if (euicc_derutil_unpack_find_tag(&tmpnode, 0xBF27, tmpnode.value, tmpnode.length)
+-            < 0) // ProfileInstallationResultData
+-        {
+-            goto err;
+-        }
+-
+-        if (euicc_derutil_unpack_find_tag(&n_notificationMetadata, 0xBF2F, tmpnode.value,
+-                                          tmpnode.length)
+-            < 0) // NotificationMetadata
+-        {
+-            goto err;
+-        }
+-
+-        if (euicc_derutil_unpack_find_tag(&tmpnode, 0xA2, tmpnode.value, tmpnode.length) < 0) // finalResult
+-        {
+-            goto err;
++static int parse_notification_metadata(struct es10b_notification_metadata_list *p,
++                                        const struct euicc_derutil_node *item) {
++    struct euicc_derutil_node field;
++    unsigned seen = 0;
++    p->profileManagementOperation = ES10B_PROFILE_MANAGEMENT_OPERATION_NULL;
++    for (uint32_t inner = 0; inner < item->length; inner += field.self.length) {
++        if (euicc_derutil_unpack_first(&field, item->value + inner, item->length - inner)) return -1;
++        unsigned flag = 0;
++        switch (field.tag) {
++        case 0x80: {
++            flag = 1;
++            long value = euicc_derutil_convert_integer2long(field.value, field.length);
++            if (value < 0) return -1;
++            p->seqNumber = value;
++            break;
+         }
+-
+-        if (euicc_derutil_unpack_first(&n_finalResult, tmpnode.value, tmpnode.length) < 0) {
+-            goto err;
++        case 0x81:
++            flag = 2;
++            if (field.length != 2 || field.value[0] > 7 ||
++                (field.value[1] & ((1U << field.value[0]) - 1)) != 0) return -1;
++            switch (field.value[1]) {
++            case ES10B_PROFILE_MANAGEMENT_OPERATION_INSTALL:
++            case ES10B_PROFILE_MANAGEMENT_OPERATION_ENABLE:
++            case ES10B_PROFILE_MANAGEMENT_OPERATION_DISABLE:
++            case ES10B_PROFILE_MANAGEMENT_OPERATION_DELETE:
++                p->profileManagementOperation = field.value[1];
++                break;
++            default: return -1;
++            }
++            break;
++        case 0x0C:
++            flag = 4;
++            if ((seen & flag) || field.length == 0 || field.length > 253 ||
++                euicc_derutil_validate_utf8(field.value, field.length, 253)) return -1;
++            p->notificationAddress = malloc(field.length + 1);
++            if (p->notificationAddress == NULL) return -1;
++            memcpy(p->notificationAddress, field.value, field.length);
++            p->notificationAddress[field.length] = '\0';
++            break;
++        case 0x5A:
++            flag = 8;
++            if ((seen & flag) || field.length != 10) return -1;
++            p->iccid = malloc(21);
++            if (p->iccid == NULL || euicc_hexutil_bin2gsmbcd(p->iccid, 21, field.value, field.length) <= 0) return -1;
++            for (const char *digit = p->iccid; *digit; digit++) {
++                if (*digit < '0' || *digit > '9') return -1;
++            }
++            break;
++        default: break;
+         }
++        if (seen & flag) return -1;
++        seen |= flag;
++    }
++    return (seen & 7) == 7 ? 0 : -1;
++}
+ 
+-        if (euicc_derutil_unpack_find_tag(&n_sequenceNumber, 0x80, n_notificationMetadata.value,
+-                                          n_notificationMetadata.length)
+-            == 0) {
+-            result->seqNumber = euicc_derutil_convert_bin2long(n_sequenceNumber.value, n_sequenceNumber.length);
++static int parse_installation_result(struct euicc_ctx *ctx, const uint8_t *buffer, uint32_t length,
++                                      struct es10b_load_bound_profile_package_result *result) {
++    struct euicc_derutil_node root, data, signature, field, final;
++    struct euicc_derutil_node ordered[4];
++    struct es10b_notification_metadata_list metadata = {0};
++    unsigned seen = 0;
++    int outcome = -1;
++    if (euicc_derutil_unpack_first(&root, buffer, length) || root.tag != 0xBF37 || root.self.length != length ||
++        euicc_derutil_unpack_first(&data, root.value, root.length) || data.tag != 0xBF27 ||
++        euicc_derutil_unpack_next(&signature, &data, root.value, root.length) || signature.tag != 0x5F37 ||
++        signature.length == 0 || data.self.length + signature.self.length != root.length ||
++        required_fields(&data, (uint16_t[]){0x80, 0xBF2F, 0x06, 0xA2}, 4, ordered)) goto out;
++    for (uint32_t offset = 0; offset < data.length; offset += field.self.length) {
++        if (euicc_derutil_unpack_first(&field, data.value + offset, data.length - offset)) goto out;
++        unsigned flag = 0;
++        switch (field.tag) {
++        case 0x80:
++            flag = 1;
++            if (!transaction_matches(ctx, &field)) goto out;
++            break;
++        case 0xBF2F:
++            flag = 2;
++            if ((seen & flag) || parse_notification_metadata(&metadata, &field) ||
++                metadata.profileManagementOperation != ES10B_PROFILE_MANAGEMENT_OPERATION_INSTALL) goto out;
++            break;
++        case 0xA2:
++            flag = 4;
++            if (euicc_derutil_unpack_first(&final, field.value, field.length) || final.self.length != field.length ||
++                (final.tag != 0xA0 && final.tag != 0xA1)) goto out;
++            break;
++        case 0x06: // Mandatory SM-DP+ OID; a malformed subidentifier is not metadata.
++            flag = 8;
++            if (euicc_derutil_validate_oid(field.value, field.length)) goto out;
++            break;
++        default: break;
+         }
+-
+-        if (euicc_derutil_unpack_find_tag(&n_iccid, 0x5A, n_notificationMetadata.value, n_notificationMetadata.length)
+-            == 0) {
+-            result->iccid = malloc((n_iccid.length * 2) + 1);
+-            if (result->iccid) {
+-                if (euicc_hexutil_bin2gsmbcd(result->iccid, (n_iccid.length * 2) + 1, n_iccid.value, n_iccid.length)
+-                    < 0) {
+-                    free(result->iccid);
+-                    result->iccid = NULL;
++        if (seen & flag) goto out;
++        seen |= flag;
++    }
++    if ((seen & 15) != 15) goto out;
++    if (required_fields(&final, final.tag == 0xA0 ? (uint16_t[]){0x4F, 0x81} : (uint16_t[]){0x80, 0x81}, 2, ordered)) goto out;
++    seen = 0;
++    for (uint32_t offset = 0; offset < final.length; offset += field.self.length) {
++        if (euicc_derutil_unpack_first(&field, final.value + offset, final.length - offset)) goto out;
++        unsigned flag = 0;
++        if (final.tag == 0xA0) {
++            if (field.tag == 0x4F) {
++                flag = 1;
++                if (field.length < 5 || field.length > 16) goto out;
++            } else if (field.tag == 0x81) {
++                flag = 2;
++            }
++        } else {
++            if (field.tag == 0x80 || field.tag == 0x81) {
++                flag = field.tag == 0x80 ? 1 : 2;
++                long value = euicc_derutil_convert_integer2long(field.value, field.length);
++                if (value < 0) goto out;
++                if (flag == 1) {
++                    if (value > ES10B_BPP_COMMAND_ID_LOAD_PROFILE_ELEMENTS) goto out;
++                    result->bppCommandId = value;
++                } else {
++                    if (value < 1 || (value > 15 && value != 127)) goto out;
++                    result->errorReason = value;
+                 }
++            } else if (field.tag == 0x82) {
++                flag = 4; // Optional SIMAlliance response is an OCTET STRING, not an INTEGER.
+             }
+         }
++        if (seen & flag) goto out;
++        seen |= flag;
++    }
++    if ((seen & 3) != 3) goto out;
++    result->seqNumber = metadata.seqNumber;
++    result->iccid = metadata.iccid;
++    metadata.iccid = NULL;
++    // Zero means a structurally valid terminal card error (also a forwardable pending notification).
++    outcome = final.tag == 0xA0 ? 1 : 0;
++out:
++    free(metadata.notificationAddress);
++    free(metadata.iccid);
++    return outcome;
++}
+ 
+-        switch (n_finalResult.tag) {
+-        case 0xA0: // SuccessResult
++static int validate_pending_notification(const struct euicc_derutil_node *notification,
++                                         struct es10b_notification_metadata_list *metadata) {
++    struct euicc_derutil_node fields[4], data, metadata_node;
++    if (notification->tag == 0xBF37) {
++        struct es10b_load_bound_profile_package_result result = {0};
++        int parsed = parse_installation_result(NULL, notification->self.ptr, notification->self.length, &result);
++        free(result.iccid);
++        if (parsed < 0 || euicc_derutil_unpack_find_tag(&data, 0xBF27, notification->value, notification->length) ||
++            euicc_derutil_unpack_find_tag(&metadata_node, 0xBF2F, data.value, data.length)) return -1;
++    } else if (notification->tag == 0x30) {
++        if (required_fields(notification, (uint16_t[]){0xBF2F, 0x5F37, 0x30, 0x30}, 4, fields) ||
++            fields[1].length == 0 || validate_certificate(&fields[2]) || validate_certificate(&fields[3])) return -1;
++        metadata_node = fields[0];
++    } else return -1;
++    if (parse_notification_metadata(metadata, &metadata_node)) return -1;
++    if (notification->tag == 0x30 && metadata->profileManagementOperation == ES10B_PROFILE_MANAGEMENT_OPERATION_INSTALL) return -1;
++    return 0;
++}
++
++struct bpp_response { uint8_t *buffer; unsigned length; };
++
++static int validate_initialise_secure_channel(const struct euicc_ctx *ctx, const struct euicc_derutil_node *node) {
++    struct euicc_derutil_node field;
++    unsigned seen = 0;
++    for (uint32_t offset = 0; offset < node->length; offset += field.self.length) {
++        if (euicc_derutil_unpack_first(&field, node->value + offset, node->length - offset)) return -1;
++        unsigned flag = 0;
++        switch (field.tag) {
++        case 0x82:
++            flag = 1;
++            if (field.length != 1 || field.value[0] != 1) return -1;
+             break;
+-        case 0xA1: // ErrorResult
+-            tmpnode.self.ptr = n_finalResult.value;
+-            tmpnode.self.length = 0;
+-            while (euicc_derutil_unpack_next(&tmpnode, &tmpnode, n_finalResult.value, n_finalResult.length) == 0) {
+-                long tmpint;
+-                switch (tmpnode.tag) {
+-                case 0x80:
+-                    tmpint = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
+-                    switch (tmpint) {
+-                    case ES10B_BPP_COMMAND_ID_INITIALISE_SECURE_CHANNEL:
+-                    case ES10B_BPP_COMMAND_ID_CONFIGURE_ISDP:
+-                    case ES10B_BPP_COMMAND_ID_STORE_METADATA:
+-                    case ES10B_BPP_COMMAND_ID_STORE_METADATA2:
+-                    case ES10B_BPP_COMMAND_ID_REPLACE_SESSION_KEYS:
+-                    case ES10B_BPP_COMMAND_ID_LOAD_PROFILE_ELEMENTS:
+-                        result->bppCommandId = tmpint;
+-                        break;
+-                    default:
+-                        result->bppCommandId = ES10B_BPP_COMMAND_ID_UNDEFINED;
+-                        break;
+-                    }
+-                    break;
+-                case 0x81:
+-                    tmpint = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
+-                    switch (tmpint) {
+-                    case ES10B_ERROR_REASON_INCORRECT_INPUT_VALUES:
+-                    case ES10B_ERROR_REASON_INVALID_SIGNATURE:
+-                    case ES10B_ERROR_REASON_INVALID_TRANSACTION_ID:
+-                    case ES10B_ERROR_REASON_UNSUPPORTED_CRT_VALUES:
+-                    case ES10B_ERROR_REASON_UNSUPPORTED_REMOTE_OPERATION_TYPE:
+-                    case ES10B_ERROR_REASON_UNSUPPORTED_PROFILE_CLASS:
+-                    case ES10B_ERROR_REASON_SCP03T_STRUCTURE_ERROR:
+-                    case ES10B_ERROR_REASON_SCP03T_SECURITY_ERROR:
+-                    case ES10B_ERROR_REASON_INSTALL_FAILED_DUE_TO_ICCID_ALREADY_EXISTS_ON_EUICC:
+-                    case ES10B_ERROR_REASON_INSTALL_FAILED_DUE_TO_INSUFFICIENT_MEMORY_FOR_PROFILE:
+-                    case ES10B_ERROR_REASON_INSTALL_FAILED_DUE_TO_INTERRUPTION:
+-                    case ES10B_ERROR_REASON_INSTALL_FAILED_DUE_TO_PE_PROCESSING_ERROR:
+-                    case ES10B_ERROR_REASON_INSTALL_FAILED_DUE_TO_DATA_MISMATCH:
+-                    case ES10B_ERROR_REASON_TEST_PROFILE_INSTALL_FAILED_DUE_TO_INVALID_NAA_KEY:
+-                    case ES10B_ERROR_REASON_PPR_NOT_ALLOWED:
+-                    case ES10B_ERROR_REASON_INSTALL_FAILED_DUE_TO_UNKNOWN_ERROR:
+-                        result->errorReason = tmpint;
+-                        break;
+-                    default:
+-                        result->errorReason = ES10B_ERROR_REASON_UNDEFINED;
+-                        break;
+-                    }
+-                    break;
+-                default:
+-                    break;
++        case 0x80:
++            flag = 2;
++            if (!transaction_matches(ctx, &field)) return -1;
++            break;
++        case 0xA6: {
++            flag = 4;
++            struct euicc_derutil_node item;
++            unsigned inner_seen = 0;
++            for (uint32_t inner = 0; inner < field.length; inner += item.self.length) {
++                if (euicc_derutil_unpack_first(&item, field.value + inner, field.length - inner)) return -1;
++                unsigned inner_flag = 0;
++                if (item.tag == 0x80) {
++                    inner_flag = 1;
++                    if (item.length != 1 || item.value[0] != 0x88) return -1;
++                } else if (item.tag == 0x81) {
++                    inner_flag = 2;
++                    if (item.length != 1 || item.value[0] != 0x10) return -1;
++                } else if (item.tag == 0x84) {
++                    inner_flag = 4;
++                    if (item.length == 0 || item.length > 16) return -1;
+                 }
++                if (inner_seen & inner_flag) return -1;
++                inner_seen |= inner_flag;
+             }
+-            goto err;
+-        default:
+-            goto err;
++            if ((inner_seen & 7) != 7) return -1;
++            break;
+         }
++        case 0x5F49: flag = 8; if (field.length == 0) return -1; break;
++        case 0x5F37: flag = 16; if (field.length == 0) return -1; break;
++        default: break;
++        }
++        if (seen & flag) return -1;
++        seen |= flag;
+     }
++    return (seen & 31) == 31 ? 0 : -1;
++}
+ 
+-    fret = 0;
+-    goto exit;
++static int collect_bpp_response(struct apdu_response *response, void *userdata) {
++    struct bpp_response *collected = userdata;
++    if (response->length > 32 * 1024 * 1024U - collected->length) return -1;
++    uint8_t *resized = realloc(collected->buffer, collected->length + response->length);
++    if (resized == NULL) return -1;
++    collected->buffer = resized;
++    memcpy(resized + collected->length, response->data, response->length);
++    collected->length += response->length;
++    // Drain the response, then stop: never submit more BPP bytes after a terminal response.
++    return 1;
++}
+ 
+-err:
+-    fret = -1;
+-exit:
+-    free(respbuf);
+-    respbuf = NULL;
+-    return fret;
++static int es10b_load_bound_profile_package_tx(struct euicc_ctx *ctx,
++                                               struct es10b_load_bound_profile_package_result *result,
++                                               const uint8_t *request, uint32_t length) {
++    struct bpp_response response = {0};
++    int outcome = -1;
++    int completion = es10x_command_iter(ctx, request, length, collect_bpp_response, &response);
++    if (completion < 0) goto out;
++    if (response.length == 0) outcome = 0;
++    else {
++        outcome = parse_installation_result(ctx, response.buffer, response.length, result);
++        if (outcome == 0) outcome = -1; // Terminal card errors stop BPP submission too.
++    }
++    if (outcome == 1 && completion != ES10X_RESPONSE_COMPLETE) outcome = -1;
++out:
++    free(response.buffer);
++    return outcome;
+ }
+ 
+ int es10b_load_bound_profile_package_r(struct euicc_ctx *ctx, struct es10b_load_bound_profile_package_result *result,
+-                                       const char *b64_BoundProfilePackage) {
+-    int fret = 0;
+-
++                                        const char *b64_BoundProfilePackage) {
+     uint8_t *bpp = NULL;
+-    int bpp_len;
+-
+-    const uint8_t *reqbuf;
+-    int reqbuf_len;
+-
+-    struct euicc_derutil_node tmpnode, tmpchildnode, n_BoundProfilePackage;
+-
+-    bpp = malloc(euicc_base64_decode_len(b64_BoundProfilePackage));
+-    if (!bpp) {
+-        goto err;
+-    }
+-    if ((bpp_len = euicc_base64_decode(bpp, b64_BoundProfilePackage)) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_BoundProfilePackage, 0xBF36, bpp, bpp_len) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, 0xBF23, n_BoundProfilePackage.value, n_BoundProfilePackage.length)
+-        < 0) {
+-        goto err;
+-    }
+-
+-    reqbuf = n_BoundProfilePackage.self.ptr;
+-    reqbuf_len = tmpnode.self.ptr - n_BoundProfilePackage.self.ptr + tmpnode.self.length;
+-
+-    if (es10b_load_bound_profile_package_tx(ctx, result, reqbuf, reqbuf_len) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, 0xA0, n_BoundProfilePackage.value, n_BoundProfilePackage.length) < 0) {
+-        goto err;
+-    }
+-
+-    reqbuf = tmpnode.self.ptr;
+-    reqbuf_len = tmpnode.self.length;
+-
+-    if (es10b_load_bound_profile_package_tx(ctx, result, reqbuf, reqbuf_len) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, 0xA1, n_BoundProfilePackage.value, n_BoundProfilePackage.length) < 0) {
+-        goto err;
+-    }
+-
+-    reqbuf = tmpnode.self.ptr;
+-    reqbuf_len = tmpnode.value - tmpnode.self.ptr;
+-
+-    if (es10b_load_bound_profile_package_tx(ctx, result, reqbuf, reqbuf_len) < 0) {
+-        goto err;
+-    }
+-
+-    tmpchildnode.self.ptr = tmpnode.value;
+-    tmpchildnode.self.length = 0;
+-
+-    while (euicc_derutil_unpack_next(&tmpchildnode, &tmpchildnode, tmpnode.value, tmpnode.length) == 0) {
+-        reqbuf = tmpchildnode.self.ptr;
+-        reqbuf_len = tmpchildnode.self.length;
+-
+-        if (es10b_load_bound_profile_package_tx(ctx, result, reqbuf, reqbuf_len) < 0) {
+-            goto err;
+-        }
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, 0xA2, n_BoundProfilePackage.value, n_BoundProfilePackage.length) == 0) {
+-        reqbuf = tmpnode.self.ptr;
+-        reqbuf_len = tmpnode.self.length;
+-
+-        if (es10b_load_bound_profile_package_tx(ctx, result, reqbuf, reqbuf_len) < 0) {
+-            goto err;
++    uint32_t length = 0;
++    struct euicc_derutil_node root, segments[5], chunk;
++    uint32_t count = 0;
++    int outcome = -1;
++    if (ctx == NULL || result == NULL) return -1;
++    // Caller receives ownership of the optional result ICCID, on success or error.
++    memset(result, 0, sizeof(*result));
++    result->errorReason = ES10B_ERROR_REASON_UNDEFINED;
++    result->bppCommandId = ES10B_BPP_COMMAND_ID_UNDEFINED;
++    if (euicc_base64_decode_alloc(&bpp, &length, b64_BoundProfilePackage) ||
++        euicc_derutil_unpack_first(&root, bpp, length) || root.tag != 0xBF36 || root.self.length != length) goto out;
++
++    // Validate complete segmentation before the first APDU; no malformed-prefix installation.
++    for (uint32_t offset = 0; offset < root.length; offset += segments[count++].self.length) {
++        if (count == 5 || euicc_derutil_unpack_first(&segments[count], root.value + offset, root.length - offset)) goto out;
++    }
++    if ((count != 4 && count != 5) || segments[0].tag != 0xBF23 || segments[0].length == 0 || segments[1].tag != 0xA0 ||
++        segments[2].tag != 0xA1 || segments[count - 1].tag != 0xA3 || (count == 5 && segments[3].tag != 0xA2)) goto out;
++    if (validate_initialise_secure_channel(ctx, &segments[0])) goto out;
++    for (uint32_t i = 1; i < count; i++) {
++        uint16_t tag = segments[i].tag == 0xA1 ? 0x88 : segments[i].tag == 0xA3 ? 0x86 : 0x87;
++        if (segments[i].length == 0) goto out;
++        for (uint32_t offset = 0; offset < segments[i].length; offset += chunk.self.length) {
++            if (euicc_derutil_unpack_first(&chunk, segments[i].value + offset, segments[i].length - offset) ||
++                chunk.tag != tag || chunk.length == 0) goto out;
+         }
+     }
+-
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, 0xA3, n_BoundProfilePackage.value, n_BoundProfilePackage.length) < 0) {
+-        goto err;
+-    }
+-
+-    reqbuf = tmpnode.self.ptr;
+-    reqbuf_len = tmpnode.value - tmpnode.self.ptr;
+-
+-    if (es10b_load_bound_profile_package_tx(ctx, result, reqbuf, reqbuf_len) < 0) {
+-        goto err;
+-    }
+-
+-    tmpchildnode.self.ptr = tmpnode.value;
+-    tmpchildnode.self.length = 0;
+-
+-    while (euicc_derutil_unpack_next(&tmpchildnode, &tmpchildnode, tmpnode.value, tmpnode.length) == 0) {
+-        reqbuf = tmpchildnode.self.ptr;
+-        reqbuf_len = tmpchildnode.self.length;
+-
+-        if (es10b_load_bound_profile_package_tx(ctx, result, reqbuf, reqbuf_len) < 0) {
+-            goto err;
++    if (es10b_load_bound_profile_package_tx(ctx, result, root.self.ptr,
++        segments[0].self.ptr - root.self.ptr + segments[0].self.length) != 0) goto out;
++    for (uint32_t i = 1; i < count; i++) {
++        const struct euicc_derutil_node *segment = &segments[i];
++        if (segment->tag == 0xA0 || segment->tag == 0xA2) {
++            if (es10b_load_bound_profile_package_tx(ctx, result, segment->self.ptr, segment->self.length) != 0) goto out;
++        } else {
++            if (es10b_load_bound_profile_package_tx(ctx, result, segment->self.ptr,
++                segment->value - segment->self.ptr) != 0) goto out;
++            for (uint32_t offset = 0; offset < segment->length; offset += chunk.self.length) {
++                // Already validated above; do not confuse malformed termination with completion.
++                if (euicc_derutil_unpack_first(&chunk, segment->value + offset, segment->length - offset)) goto out;
++                int terminal = es10b_load_bound_profile_package_tx(ctx, result, chunk.self.ptr, chunk.self.length);
++                if (terminal != 0) {
++                    if (terminal == 1 && i == count - 1 && offset + chunk.self.length == segment->length) outcome = 0;
++                    goto out;
++                }
++            }
+         }
+     }
+-
+-    goto exit;
+-
+-err:
+-    fret = -1;
+-exit:
++    // Acknowledged chunks without a terminal installation result are not success.
++out:
+     free(bpp);
+-    bpp = NULL;
+-    return fret;
++    return outcome;
+ }
+ 
+ int es10b_get_euicc_challenge_r(struct euicc_ctx *ctx, char **b64_euiccChallenge) {
++    if (ctx == NULL || b64_euiccChallenge == NULL) return -1;
++    *b64_euiccChallenge = NULL;
+     int fret = 0;
+     struct euicc_derutil_node n_request = {
+         .tag = 0xBF2E, // GetEuiccDataRequest
+@@ -430,13 +621,14 @@ int es10b_get_euicc_challenge_r(struct euicc_ctx *ctx, char **b64_euiccChallenge
+         goto err;
+     }
+ 
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, n_request.tag, respbuf, resplen)) {
++    if (euicc_derutil_unpack_single(&tmpnode, n_request.tag, respbuf, resplen)) {
+         goto err;
+     }
+ 
+     if (euicc_derutil_unpack_find_tag(&tmpnode, 0x80, tmpnode.value, tmpnode.length)) {
+         goto err;
+     }
++    if (tmpnode.length != 16) goto err;
+ 
+     *b64_euiccChallenge = malloc(euicc_base64_encode_len(tmpnode.length));
+     if (!(*b64_euiccChallenge)) {
+@@ -459,6 +651,8 @@ exit:
+ }
+ 
+ int es10b_get_euicc_info_r(struct euicc_ctx *ctx, char **b64_EUICCInfo1) {
++    if (ctx == NULL || b64_EUICCInfo1 == NULL) return -1;
++    *b64_EUICCInfo1 = NULL;
+     int fret = 0;
+     struct euicc_derutil_node n_request = {
+         .tag = 0xBF20, // GetEuiccInfo1Request
+@@ -478,7 +672,7 @@ int es10b_get_euicc_info_r(struct euicc_ctx *ctx, char **b64_EUICCInfo1) {
+         goto err;
+     }
+ 
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, n_request.tag, respbuf, resplen)) {
++    if (euicc_derutil_unpack_single(&tmpnode, n_request.tag, respbuf, resplen) || validate_info1(&tmpnode)) {
+         goto err;
+     }
+ 
+@@ -503,8 +697,10 @@ exit:
+ }
+ 
+ int es10b_authenticate_server_r(struct euicc_ctx *ctx, uint8_t **transaction_id, uint32_t *transaction_id_len,
+-                                char **b64_AuthenticateServerResponse, struct es10b_authenticate_server_param *param,
+-                                struct es10b_authenticate_server_param_user *param_user) {
++                                 char **b64_AuthenticateServerResponse, struct es10b_authenticate_server_param *param,
++                                 struct es10b_authenticate_server_param_user *param_user) {
++    if (ctx == NULL || transaction_id == NULL || transaction_id_len == NULL ||
++        b64_AuthenticateServerResponse == NULL || param == NULL || param_user == NULL) return -1;
+     int fret = 0;
+     uint8_t *reqbuf = NULL;
+     uint32_t reqlen;
+@@ -513,9 +709,10 @@ int es10b_authenticate_server_r(struct euicc_ctx *ctx, uint8_t **transaction_id,
+ 
+     uint8_t imei[8];
+     uint8_t *serverSigned1 = NULL, *serverSignature1 = NULL, *euiccCiPKIdToBeUsed = NULL, *serverCertificate = NULL;
+-    int serverSigned1_len, serverSignature1_len, euiccCiPKIdToBeUsed_len, serverCertificate_len;
++    uint32_t serverSigned1_len, serverSignature1_len, euiccCiPKIdToBeUsed_len, serverCertificate_len;
+     struct euicc_derutil_node n_request, n_serverSigned1, n_transactionId, n_serverSignature1, n_euiccCiPKIdToBeUsed,
+         n_serverCertificate, n_CtxParams1, n_matchingId, n_deviceInfo, n_tac, n_deviceCapabilities, n_imei;
++    struct euicc_derutil_node server_fields[4];
+ 
+     *transaction_id = NULL;
+     *transaction_id_len = 0;
+@@ -533,59 +730,32 @@ int es10b_authenticate_server_r(struct euicc_ctx *ctx, uint8_t **transaction_id,
+     memset(&n_deviceCapabilities, 0, sizeof(n_deviceCapabilities));
+     memset(&n_imei, 0, sizeof(n_imei));
+ 
+-    serverSigned1 = malloc(euicc_base64_decode_len(param->b64_serverSigned1));
+-    if (!serverSigned1) {
+-        goto err;
+-    }
+-
+-    serverSignature1 = malloc(euicc_base64_decode_len(param->b64_serverSignature1));
+-    if (!serverSignature1) {
++    if (euicc_base64_decode_alloc(&serverSigned1, &serverSigned1_len, param->b64_serverSigned1) ||
++        euicc_base64_decode_alloc(&serverSignature1, &serverSignature1_len, param->b64_serverSignature1) ||
++        euicc_base64_decode_alloc(&euiccCiPKIdToBeUsed, &euiccCiPKIdToBeUsed_len, param->b64_euiccCiPKIdToBeUsed) ||
++        euicc_base64_decode_alloc(&serverCertificate, &serverCertificate_len, param->b64_serverCertificate)) {
+         goto err;
+     }
+ 
+-    euiccCiPKIdToBeUsed = malloc(euicc_base64_decode_len(param->b64_euiccCiPKIdToBeUsed));
+-    if (!euiccCiPKIdToBeUsed) {
++    if (euicc_derutil_unpack_single(&n_serverSigned1, 0x30, serverSigned1, serverSigned1_len) < 0) {
+         goto err;
+     }
+ 
+-    serverCertificate = malloc(euicc_base64_decode_len(param->b64_serverCertificate));
+-    if (!serverCertificate) {
++    if (validate_signed1_input(ctx, &n_serverSigned1, server_fields)) {
+         goto err;
+     }
++    n_transactionId = server_fields[0];
+ 
+-    if ((serverSigned1_len = euicc_base64_decode(serverSigned1, param->b64_serverSigned1)) < 0) {
++    if (euicc_derutil_unpack_single(&n_serverSignature1, 0x5F37, serverSignature1, serverSignature1_len) < 0 || n_serverSignature1.length == 0) {
+         goto err;
+     }
+ 
+-    if ((serverSignature1_len = euicc_base64_decode(serverSignature1, param->b64_serverSignature1)) < 0) {
++    if (euicc_derutil_unpack_single(&n_euiccCiPKIdToBeUsed, 0x04, euiccCiPKIdToBeUsed, euiccCiPKIdToBeUsed_len) < 0 || n_euiccCiPKIdToBeUsed.length == 0) {
+         goto err;
+     }
+ 
+-    if ((euiccCiPKIdToBeUsed_len = euicc_base64_decode(euiccCiPKIdToBeUsed, param->b64_euiccCiPKIdToBeUsed)) < 0) {
+-        goto err;
+-    }
+-
+-    if ((serverCertificate_len = euicc_base64_decode(serverCertificate, param->b64_serverCertificate)) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_serverSigned1, 0x30, serverSigned1, serverSigned1_len) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_transactionId, 0x80, n_serverSigned1.value, n_serverSigned1.length) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_serverSignature1, 0x5F37, serverSignature1, serverSignature1_len) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_euiccCiPKIdToBeUsed, 0x04, euiccCiPKIdToBeUsed, euiccCiPKIdToBeUsed_len) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_serverCertificate, 0x30, serverCertificate, serverCertificate_len) < 0) {
++    if (euicc_derutil_unpack_single(&n_serverCertificate, 0x30, serverCertificate, serverCertificate_len) < 0 ||
++        validate_certificate(&n_serverCertificate)) {
+         goto err;
+     }
+ 
+@@ -614,8 +784,11 @@ int es10b_authenticate_server_r(struct euicc_ctx *ctx, uint8_t **transaction_id,
+     if (param_user->imei) {
+         int imei_len;
+ 
++        if (strlen(param_user->imei) != 15) goto err;
++        for (const char *digit = param_user->imei; *digit; digit++) if (*digit < '0' || *digit > '9') goto err;
++
+         imei_len = euicc_hexutil_gsmbcd2bin(imei, sizeof(imei), param_user->imei, 0);
+-        if (imei_len < 0) {
++        if (imei_len != 8) {
+             goto err;
+         }
+ 
+@@ -641,16 +814,9 @@ int es10b_authenticate_server_r(struct euicc_ctx *ctx, uint8_t **transaction_id,
+         goto err;
+     }
+ 
+-    free(serverSigned1);
+-    serverSigned1 = NULL;
+-    free(serverSignature1);
+-    serverSignature1 = NULL;
+-    free(euiccCiPKIdToBeUsed);
+-    euiccCiPKIdToBeUsed = NULL;
+-    free(serverCertificate);
+-    serverCertificate = NULL;
+-
+-    if (es10x_command(ctx, &respbuf, &resplen, reqbuf, reqlen) < 0) {
++    if (es10x_command(ctx, &respbuf, &resplen, reqbuf, reqlen) < 0 ||
++        euicc_derutil_unpack_single(&n_request, 0xBF38, respbuf, resplen) ||
++        validate_authenticate_response(&n_request, server_fields, &n_CtxParams1)) {
+         goto err;
+     }
+ 
+@@ -694,7 +860,11 @@ exit:
+ }
+ 
+ int es10b_cancel_session_r(struct euicc_ctx *ctx, char **b64_CancelSessionResponse,
+-                           struct es10b_cancel_session_param *param) {
++                            struct es10b_cancel_session_param *param) {
++    if (ctx == NULL || b64_CancelSessionResponse == NULL || param == NULL) return -1;
++    *b64_CancelSessionResponse = NULL;
++    if (param->transactionId == NULL || param->transactionIdLen == 0 || param->transactionIdLen > 16 ||
++        !valid_cancel_reason(param->reason)) return -1;
+     int fret = 0;
+     struct euicc_derutil_node n_request, n_transactionId, n_reason;
+     uint8_t reason_buf[sizeof(enum es10b_cancel_session_reason)];
+@@ -720,6 +890,7 @@ int es10b_cancel_session_r(struct euicc_ctx *ctx, char **b64_CancelSessionRespon
+     n_transactionId.value = (const uint8_t *)param->transactionId;
+     n_transactionId.length = param->transactionIdLen;
+     n_transactionId.pack.next = &n_reason;
++    if (!transaction_matches(ctx, &n_transactionId)) goto err;
+ 
+     n_reason.tag = 0x81;
+     n_reason.value = reason_buf;
+@@ -734,7 +905,7 @@ int es10b_cancel_session_r(struct euicc_ctx *ctx, char **b64_CancelSessionRespon
+         goto err;
+     }
+ 
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, n_request.tag, respbuf, resplen)) {
++    if (euicc_derutil_unpack_single(&tmpnode, n_request.tag, respbuf, resplen) || validate_cancel_response(&tmpnode, param)) {
+         goto err;
+     }
+ 
+@@ -897,6 +1068,8 @@ int es10b_authenticate_server(struct euicc_ctx *ctx, const char *matchingId, con
+ 
+ int es10b_cancel_session(struct euicc_ctx *ctx, enum es10b_cancel_session_reason reason) {
+     int fret;
++    if (ctx == NULL) return -1;
++    uint8_t transaction[16];
+ 
+     struct es10b_cancel_session_param param = {
+         .transactionId = ctx->http._internal.transaction_id_bin,
+@@ -904,12 +1077,13 @@ int es10b_cancel_session(struct euicc_ctx *ctx, enum es10b_cancel_session_reason
+         .reason = reason,
+     };
+ 
+-    if (ctx->http._internal.transaction_id_bin == NULL) {
+-        return -1;
+-    }
+-
+-    if (ctx->http._internal.transaction_id_bin_len == 0) {
+-        return -1;
++    if (param.transactionId == NULL) {
++        // A failed/malformed authentication reply must not publish success outputs, but
++        // the initiating ES9+ transaction still identifies the owner's cancellation.
++        int length = euicc_hexutil_hex2bin(transaction, sizeof(transaction), ctx->http._internal.transaction_id_http);
++        if (length <= 0 || length > 16) return -1;
++        param.transactionId = transaction;
++        param.transactionIdLen = length;
+     }
+ 
+     if (ctx->http._internal.b64_cancel_session_response) {
+@@ -925,124 +1099,52 @@ int es10b_cancel_session(struct euicc_ctx *ctx, enum es10b_cancel_session_reason
+     return fret;
+ }
+ 
+-int es10b_list_notification(struct euicc_ctx *ctx, struct es10b_notification_metadata_list **notificationMetadataList) {
+-    int fret = 0;
+-    struct euicc_derutil_node n_request = {
+-        .tag = 0xBF28, // ListNotificationRequest
+-    };
+-    uint32_t reqlen;
+-    uint8_t *respbuf = NULL;
+-    unsigned resplen;
+-
+-    struct euicc_derutil_node tmpnode, n_notificationMetadataList, n_NotificationMetadata;
+-
+-    struct es10b_notification_metadata_list *list_wptr = NULL;
+-
++int es10b_parse_notifications(const uint8_t *buffer, uint32_t length,
++                               struct es10b_notification_metadata_list **notificationMetadataList) {
++    struct euicc_derutil_node root, list, item;
++    struct es10b_notification_metadata_list **tail = notificationMetadataList;
++    if (notificationMetadataList == NULL) return -1;
+     *notificationMetadataList = NULL;
+-
+-    reqlen = sizeof(ctx->apdu._internal.request_buffer.body);
+-    if (euicc_derutil_pack(ctx->apdu._internal.request_buffer.body, &reqlen, &n_request)) {
+-        goto err;
+-    }
+-
+-    if (es10x_command(ctx, &respbuf, &resplen, ctx->apdu._internal.request_buffer.body, reqlen) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, n_request.tag, respbuf, resplen) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_notificationMetadataList, 0xA0, tmpnode.value, tmpnode.length) < 0) {
+-        goto err;
+-    }
+-
+-    n_NotificationMetadata.self.ptr = n_notificationMetadataList.value;
+-    n_NotificationMetadata.self.length = 0;
+-
+-    while (euicc_derutil_unpack_next(&n_NotificationMetadata, &n_NotificationMetadata, n_notificationMetadataList.value,
+-                                     n_notificationMetadataList.length)
+-           == 0) {
+-        struct es10b_notification_metadata_list *p;
+-
+-        if (n_NotificationMetadata.tag != 0xBF2F) {
+-            continue;
+-        }
+-
+-        p = malloc(sizeof(struct es10b_notification_metadata_list));
+-        if (!p) {
+-            goto err;
+-        }
+-
+-        memset(p, 0, sizeof(*p));
+-
+-        tmpnode.self.ptr = n_NotificationMetadata.value;
+-        tmpnode.self.length = 0;
+-        p->profileManagementOperation = ES10B_PROFILE_MANAGEMENT_OPERATION_NULL;
+-        while (
+-            euicc_derutil_unpack_next(&tmpnode, &tmpnode, n_NotificationMetadata.value, n_NotificationMetadata.length)
+-            == 0) {
+-            switch (tmpnode.tag) {
+-            case 0x80:
+-                p->seqNumber = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
+-                break;
+-            case 0x81:
+-                if (tmpnode.length >= 2) {
+-                    switch (tmpnode.value[1]) {
+-                    case ES10B_PROFILE_MANAGEMENT_OPERATION_INSTALL:
+-                    case ES10B_PROFILE_MANAGEMENT_OPERATION_ENABLE:
+-                    case ES10B_PROFILE_MANAGEMENT_OPERATION_DISABLE:
+-                    case ES10B_PROFILE_MANAGEMENT_OPERATION_DELETE:
+-                        p->profileManagementOperation = tmpnode.value[1];
+-                        break;
+-                    default:
+-                        p->profileManagementOperation = ES10B_PROFILE_MANAGEMENT_OPERATION_UNDEFINED;
+-                        break;
+-                    }
+-                }
+-                break;
+-            case 0x0C:
+-                p->notificationAddress = malloc(tmpnode.length + 1);
+-                if (p->notificationAddress) {
+-                    memcpy(p->notificationAddress, tmpnode.value, tmpnode.length);
+-                    p->notificationAddress[tmpnode.length] = '\0';
+-                }
+-                break;
+-            case 0x5A:
+-                p->iccid = malloc((tmpnode.length * 2) + 1);
+-                if (p->iccid) {
+-                    if (euicc_hexutil_bin2gsmbcd(p->iccid, (tmpnode.length * 2) + 1, tmpnode.value, tmpnode.length)
+-                        < 0) {
+-                        free(p->iccid);
+-                        p->iccid = NULL;
+-                    }
+-                }
+-                break;
+-            }
++    if (euicc_derutil_unpack_first(&root, buffer, length) || root.tag != 0xBF28 || root.self.length != length ||
++        euicc_derutil_unpack_first(&list, root.value, root.length) || list.tag != 0xA0 ||
++        list.self.length != root.length) goto err;
++    for (uint32_t offset = 0; offset < list.length; offset += item.self.length) {
++        if (euicc_derutil_unpack_first(&item, list.value + offset, list.length - offset) || item.tag != 0xBF2F) goto err;
++        struct es10b_notification_metadata_list *p = calloc(1, sizeof(*p));
++        if (p == NULL) goto err;
++        *tail = p;
++        tail = &p->next;
++        if (parse_notification_metadata(p, &item)) goto err;
++        for (struct es10b_notification_metadata_list *prior = *notificationMetadataList; prior != p; prior = prior->next) {
++            if (prior->seqNumber == p->seqNumber) goto err;
+         }
+-
+-        if (*notificationMetadataList == NULL) {
+-            *notificationMetadataList = p;
+-        } else {
+-            list_wptr->next = p;
+-        }
+-
+-        list_wptr = p;
+     }
+-
+-    goto exit;
+-
++    return 0;
+ err:
+-    fret = -1;
+     es10b_notification_metadata_list_free_all(*notificationMetadataList);
+-exit:
+-    free(respbuf);
+-    respbuf = NULL;
+-    return fret;
++    *notificationMetadataList = NULL;
++    return -1;
++}
++
++int es10b_list_notification(struct euicc_ctx *ctx, struct es10b_notification_metadata_list **notificationMetadataList) {
++    if (ctx == NULL || notificationMetadataList == NULL) return -1;
++    struct euicc_derutil_node request = {.tag = 0xBF28};
++    uint32_t reqlen = sizeof(ctx->apdu._internal.request_buffer.body);
++    uint8_t *response = NULL;
++    unsigned length = 0;
++    int result = -1;
++    *notificationMetadataList = NULL;
++    if (euicc_derutil_pack(ctx->apdu._internal.request_buffer.body, &reqlen, &request)) return -1;
++    if (es10x_command(ctx, &response, &length, ctx->apdu._internal.request_buffer.body, reqlen) >= 0) {
++        result = es10b_parse_notifications(response, length, notificationMetadataList);
++    }
++    free(response);
++    return result;
+ }
+ 
+ int es10b_retrieve_notifications_list(struct euicc_ctx *ctx, struct es10b_pending_notification *PendingNotification,
+-                                      unsigned long seqNumber) {
++                                       unsigned long seqNumber) {
++    if (ctx == NULL || PendingNotification == NULL) return -1;
+     int fret = 0;
+     uint8_t seqNumber_buf[sizeof(seqNumber)];
+     uint32_t seqNumber_buf_len = sizeof(seqNumber_buf);
+@@ -1051,7 +1153,8 @@ int es10b_retrieve_notifications_list(struct euicc_ctx *ctx, struct es10b_pendin
+     uint8_t *respbuf = NULL;
+     unsigned resplen;
+ 
+-    struct euicc_derutil_node tmpnode, n_PendingNotification, n_NotificationMetadata;
++    struct euicc_derutil_node tmpnode, n_PendingNotification;
++    struct es10b_notification_metadata_list metadata = {0};
+ 
+     memset(PendingNotification, 0, sizeof(struct es10b_pending_notification));
+ 
+@@ -1082,11 +1185,14 @@ int es10b_retrieve_notifications_list(struct euicc_ctx *ctx, struct es10b_pendin
+         goto err;
+     }
+ 
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, n_request.tag, respbuf, resplen) < 0) {
++    if (euicc_derutil_unpack_first(&tmpnode, respbuf, resplen) < 0 || tmpnode.tag != n_request.tag ||
++        tmpnode.self.length != resplen) {
+         goto err;
+     }
+ 
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, 0xA0, tmpnode.value, tmpnode.length) < 0) {
++    unsigned root_length = tmpnode.length;
++    if (euicc_derutil_unpack_first(&tmpnode, tmpnode.value, tmpnode.length) < 0 || tmpnode.tag != 0xA0 ||
++        tmpnode.self.length != root_length) {
+         goto err;
+     }
+ 
+@@ -1095,37 +1201,11 @@ int es10b_retrieve_notifications_list(struct euicc_ctx *ctx, struct es10b_pendin
+         < 0) {
+         goto err;
+     }
++    if (n_PendingNotification.self.length != tmpnode.length) goto err;
+ 
+-    switch (n_PendingNotification.tag) {
+-    case 0xBF37: // profileInstallationResult
+-        if (euicc_derutil_unpack_find_tag(&tmpnode, 0xBF27, n_PendingNotification.value, n_PendingNotification.length)
+-            < 0) {
+-            goto err;
+-        }
+-        if (euicc_derutil_unpack_find_tag(&n_NotificationMetadata, 0xBF2F, tmpnode.value, tmpnode.length) < 0) {
+-            goto err;
+-        }
+-        break;
+-    case 0x30: // otherSignedNotification
+-        if (euicc_derutil_unpack_find_tag(&n_NotificationMetadata, 0xBF2F, n_PendingNotification.value,
+-                                          n_PendingNotification.length)
+-            < 0) {
+-            goto err;
+-        }
+-        break;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, 0x0C, n_NotificationMetadata.value, n_NotificationMetadata.length)
+-        < 0) {
+-        goto err;
+-    }
+-
+-    PendingNotification->notificationAddress = malloc(tmpnode.length + 1);
+-    if (!PendingNotification->notificationAddress) {
+-        goto err;
+-    }
+-    memcpy(PendingNotification->notificationAddress, tmpnode.value, tmpnode.length);
+-    PendingNotification->notificationAddress[tmpnode.length] = '\0';
++    if (validate_pending_notification(&n_PendingNotification, &metadata) || metadata.seqNumber != seqNumber) goto err;
++    PendingNotification->notificationAddress = metadata.notificationAddress;
++    metadata.notificationAddress = NULL;
+ 
+     PendingNotification->b64_PendingNotification = malloc(euicc_base64_encode_len(n_PendingNotification.self.length));
+     if (!PendingNotification->b64_PendingNotification) {
+@@ -1145,6 +1225,8 @@ err:
+     fret = -1;
+     es10b_pending_notification_free(PendingNotification);
+ exit:
++    free(metadata.notificationAddress);
++    free(metadata.iccid);
+     free(respbuf);
+     respbuf = NULL;
+     return fret;
+@@ -1192,7 +1274,8 @@ int es10b_remove_notification_from_list(struct euicc_ctx *ctx, unsigned long seq
+         goto err;
+     }
+ 
+-    fret = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
++    if (tmpnode.length != 1 || tmpnode.value[0] > 127) goto err;
++    fret = tmpnode.value[0];
+ 
+     goto exit;
+ 
+diff --git a/euicc/es10b.h b/euicc/es10b.h
+index 4df1556..682b2ca 100644
+--- a/euicc/es10b.h
++++ b/euicc/es10b.h
+@@ -146,6 +146,8 @@ int es10b_authenticate_server(struct euicc_ctx *ctx, const char *matchingId, con
+ int es10b_cancel_session(struct euicc_ctx *ctx, enum es10b_cancel_session_reason reason);
+ 
+ int es10b_list_notification(struct euicc_ctx *ctx, struct es10b_notification_metadata_list **notificationMetadataList);
++int es10b_parse_notifications(const uint8_t *buffer, uint32_t length,
++                              struct es10b_notification_metadata_list **notificationMetadataList);
+ int es10b_retrieve_notifications_list(struct euicc_ctx *ctx, struct es10b_pending_notification *PendingNotification,
+                                       unsigned long seqNumber);
+ int es10b_remove_notification_from_list(struct euicc_ctx *ctx, unsigned long seqNumber);
+diff --git a/euicc/es10c.c b/euicc/es10c.c
+index 4a665fe..c86d297 100644
+--- a/euicc/es10c.c
++++ b/euicc/es10c.c
+@@ -10,165 +10,147 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
+-int es10c_get_profiles_info(struct euicc_ctx *ctx, struct es10c_profile_info_list **profileInfoList) {
+-    int fret = 0;
+-    struct euicc_derutil_node n_request = {
+-        .tag = 0xBF2D, // ProfileInfoListRequest
+-    };
+-    uint32_t reqlen;
+-    uint8_t *respbuf = NULL;
+-    unsigned resplen;
+-
+-    struct euicc_derutil_node tmpnode, n_profileInfoListOk, n_ProfileInfo;
+-
+-    struct es10c_profile_info_list *list_wptr = NULL;
+-
+-    int tmpint;
+-
++int es10c_parse_profiles_info(const uint8_t *buffer, uint32_t length,
++                             struct es10c_profile_info_list **profileInfoList) {
++    struct euicc_derutil_node root, list, profile, field;
++    struct es10c_profile_info_list **tail = profileInfoList;
++    int error = ES10C_INVENTORY_PARSE_ERROR;
++    if (profileInfoList == NULL) return error;
+     *profileInfoList = NULL;
+ 
+-    reqlen = sizeof(ctx->apdu._internal.request_buffer.body);
+-    if (euicc_derutil_pack(ctx->apdu._internal.request_buffer.body, &reqlen, &n_request)) {
++    // Do not turn an error CHOICE, trailing bytes or a truncated list into empty success.
++    if (euicc_derutil_unpack_first(&root, buffer, length) || root.tag != 0xBF2D || root.self.length != length ||
++        euicc_derutil_unpack_first(&list, root.value, root.length) || list.tag != 0xA0 ||
++        list.self.length != root.length) {
+         goto err;
+     }
+ 
+-    if (es10x_command(ctx, &respbuf, &resplen, ctx->apdu._internal.request_buffer.body, reqlen) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&tmpnode, n_request.tag, respbuf, resplen) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_profileInfoListOk, 0xA0, tmpnode.value, tmpnode.length) < 0) {
+-        goto err;
+-    }
+-
+-    n_ProfileInfo.self.ptr = n_profileInfoListOk.value;
+-    n_ProfileInfo.self.length = 0;
+-
+-    while (
+-        euicc_derutil_unpack_next(&n_ProfileInfo, &n_ProfileInfo, n_profileInfoListOk.value, n_profileInfoListOk.length)
+-        == 0) {
+-        struct es10c_profile_info_list *p;
+-
+-        if (n_ProfileInfo.tag != 0xE3) {
+-            continue;
++    for (uint32_t offset = 0; offset < list.length; offset += profile.self.length) {
++        if (euicc_derutil_unpack_first(&profile, list.value + offset, list.length - offset) || profile.tag != 0xE3) {
++            goto err;
+         }
+-
+-        p = malloc(sizeof(struct es10c_profile_info_list));
++        struct es10c_profile_info_list *p = calloc(1, sizeof(*p));
+         if (!p) {
++            error = ES10C_INVENTORY_ALLOCATION_ERROR;
+             goto err;
+         }
+-
+-        memset(p, 0, sizeof(*p));
+-
+-        tmpnode.self.ptr = n_ProfileInfo.value;
+-        tmpnode.self.length = 0;
+-
++        // Link immediately so that even a failure inside the current profile is freed.
++        *tail = p;
++        tail = &p->next;
+         p->profileState = ES10C_PROFILE_STATE_NULL;
+         p->profileClass = ES10C_PROFILE_CLASS_NULL;
+         p->iconType = ES10C_ICON_TYPE_NULL;
++        unsigned seen = 0;
+ 
+-        while (euicc_derutil_unpack_next(&tmpnode, &tmpnode, n_ProfileInfo.value, n_ProfileInfo.length) == 0) {
+-            switch (tmpnode.tag) {
++        for (uint32_t inner = 0; inner < profile.length; inner += field.self.length) {
++            if (euicc_derutil_unpack_first(&field, profile.value + inner, profile.length - inner)) {
++                goto err;
++            }
++            unsigned flag = 0;
++            char **text = NULL;
++            switch (field.tag) {
+             case 0x5A:
+-                euicc_hexutil_bin2gsmbcd(p->iccid, sizeof(p->iccid), tmpnode.value, tmpnode.length);
++                flag = 1;
++                if (field.length != 10 || euicc_hexutil_bin2gsmbcd(p->iccid, sizeof(p->iccid), field.value, field.length) < 0) {
++                    goto err;
++                }
++                for (const char *digit = p->iccid; *digit; digit++) {
++                    if (*digit < '0' || *digit > '9') goto err;
++                }
++                if (p->iccid[0] == '\0') goto err;
+                 break;
+             case 0x4F:
+-                euicc_hexutil_bin2hex(p->isdpAid, sizeof(p->isdpAid), tmpnode.value, tmpnode.length);
++                flag = 2;
++                if (field.length == 0 || euicc_hexutil_bin2hex(p->isdpAid, sizeof(p->isdpAid), field.value, field.length) < 0) {
++                    goto err;
++                }
+                 break;
+             case 0x9F70:
+-                tmpint = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
+-                switch (tmpint) {
+-                case ES10C_PROFILE_STATE_DISABLED:
+-                case ES10C_PROFILE_STATE_ENABLED:
+-                    p->profileState = tmpint;
+-                    break;
+-                default:
+-                    p->profileState = ES10C_PROFILE_STATE_UNDEFINED;
+-                    break;
+-                }
++                flag = 4;
++                if (field.length != 1 || field.value[0] > ES10C_PROFILE_STATE_ENABLED) goto err;
++                p->profileState = field.value[0];
+                 break;
+             case 0x90:
+-                p->profileNickname = malloc(tmpnode.length + 1);
+-                if (p->profileNickname) {
+-                    memcpy(p->profileNickname, tmpnode.value, tmpnode.length);
+-                    p->profileNickname[tmpnode.length] = '\0';
+-                }
++                flag = 8;
++                text = &p->profileNickname;
+                 break;
+             case 0x91:
+-                p->serviceProviderName = malloc(tmpnode.length + 1);
+-                if (p->serviceProviderName) {
+-                    memcpy(p->serviceProviderName, tmpnode.value, tmpnode.length);
+-                    p->serviceProviderName[tmpnode.length] = '\0';
+-                }
++                flag = 16;
++                text = &p->serviceProviderName;
+                 break;
+             case 0x92:
+-                p->profileName = malloc(tmpnode.length + 1);
+-                if (p->profileName) {
+-                    memcpy(p->profileName, tmpnode.value, tmpnode.length);
+-                    p->profileName[tmpnode.length] = '\0';
+-                }
++                flag = 32;
++                text = &p->profileName;
+                 break;
+             case 0x93:
+-                tmpint = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
+-                switch (tmpint) {
+-                case ES10C_ICON_TYPE_JPEG:
+-                case ES10C_ICON_TYPE_PNG:
+-                    p->iconType = tmpint;
+-                    break;
+-                default:
+-                    p->iconType = ES10C_ICON_TYPE_UNDEFINED;
+-                    break;
+-                }
++                flag = 64;
++                if (field.length != 1 || field.value[0] > ES10C_ICON_TYPE_PNG) goto err;
++                p->iconType = field.value[0];
+                 break;
+             case 0x94:
+-                p->icon = malloc(euicc_base64_encode_len(tmpnode.length));
+-                if (p->icon) {
+-                    euicc_base64_encode(p->icon, tmpnode.value, tmpnode.length);
++                flag = 128;
++                if ((seen & flag) || field.length > 1024) goto err;
++                p->icon = malloc(euicc_base64_encode_len(field.length));
++                if (!p->icon) {
++                    error = ES10C_INVENTORY_ALLOCATION_ERROR;
++                    goto err;
+                 }
++                euicc_base64_encode(p->icon, field.value, field.length);
+                 break;
+             case 0x95:
+-                tmpint = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
+-                switch (tmpint) {
+-                case ES10C_PROFILE_CLASS_TEST:
+-                case ES10C_PROFILE_CLASS_PROVISIONING:
+-                case ES10C_PROFILE_CLASS_OPERATIONAL:
+-                    p->profileClass = tmpint;
+-                    break;
+-                default:
+-                    p->profileClass = ES10C_PROFILE_CLASS_UNDEFINED;
+-                    break;
+-                }
++                flag = 256;
++                if (field.length != 1 || field.value[0] > ES10C_PROFILE_CLASS_OPERATIONAL) goto err;
++                p->profileClass = field.value[0];
+                 break;
+-            case 0xB6:
+-            case 0xB7:
+-            case 0xB8:
+-            case 0x99:
+-                euicc_apdu_unhandled_tag_print(ctx->apdu.log_fp, &tmpnode);
++            default:
++                // Unknown optional metadata is not fabricated or logged.
+                 break;
+             }
++            if (seen & flag) goto err;
++            seen |= flag;
++            if (text) {
++                // UTF-8 characters may occupy four bytes. Embedded NUL is not representable here.
++                if (euicc_derutil_validate_utf8(field.value, field.length, field.tag == 0x91 ? 32 : 64)) goto err;
++                *text = malloc(field.length + 1);
++                if (!*text) {
++                    error = ES10C_INVENTORY_ALLOCATION_ERROR;
++                    goto err;
++                }
++                memcpy(*text, field.value, field.length);
++                (*text)[field.length] = '\0';
++            }
+         }
+-
+-        if (*profileInfoList == NULL) {
+-            *profileInfoList = p;
+-        } else {
+-            list_wptr->next = p;
++        // OPTIONAL in ASN.1 also permits tagList queries. This unfiltered inventory must
++        // include identity/state/class to be authoritative; absence is not a default value.
++        if ((seen & (1 | 4 | 256)) != (1 | 4 | 256)) goto err;
++        if ((seen & 128) && !(seen & 64)) goto err;
++        for (struct es10c_profile_info_list *prior = *profileInfoList; prior != p; prior = prior->next) {
++            if (!strcmp(prior->iccid, p->iccid)) goto err;
+         }
+-
+-        list_wptr = p;
+     }
+-
+-    goto exit;
+-
++    return 0;
+ err:
+-    fret = -1;
+     es10c_profile_info_list_free_all(*profileInfoList);
+-exit:
+-    free(respbuf);
+-    respbuf = NULL;
+-    return fret;
++    *profileInfoList = NULL;
++    return error;
++}
++
++int es10c_get_profiles_info(struct euicc_ctx *ctx, struct es10c_profile_info_list **profileInfoList) {
++    if (ctx == NULL || profileInfoList == NULL) return ES10C_INVENTORY_PARSE_ERROR;
++    struct euicc_derutil_node request = {.tag = 0xBF2D};
++    uint32_t reqlen = sizeof(ctx->apdu._internal.request_buffer.body);
++    uint8_t *response = NULL;
++    unsigned length = 0;
++    int result = ES10C_INVENTORY_TRANSPORT_ERROR;
++    *profileInfoList = NULL;
++    if (euicc_derutil_pack(ctx->apdu._internal.request_buffer.body, &reqlen, &request)) {
++        return ES10C_INVENTORY_PARSE_ERROR;
++    }
++    if (es10x_command(ctx, &response, &length, ctx->apdu._internal.request_buffer.body, reqlen) >= 0) {
++        result = es10c_parse_profiles_info(response, length, profileInfoList);
++    }
++    free(response);
++    return result;
+ }
+ 
+ static int es10c_enable_disable_delete_profile(struct euicc_ctx *ctx, uint16_t op_tag, const char *str_id,
+@@ -188,6 +170,7 @@ static int es10c_enable_disable_delete_profile(struct euicc_ctx *ctx, uint16_t o
+     memset(&n_profileIdentifierChoice, 0, sizeof(n_profileIdentifierChoice));
+     memset(&n_refreshFlag, 0, sizeof(n_refreshFlag));
+ 
++    if (str_id == NULL) return -1;
+     if (strlen(str_id) == 32) {
+         if ((id_len = euicc_hexutil_hex2bin(id, sizeof(id), str_id)) < 0) {
+             return -1;
+@@ -240,7 +223,8 @@ static int es10c_enable_disable_delete_profile(struct euicc_ctx *ctx, uint16_t o
+         goto err;
+     }
+ 
+-    fret = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
++    if (tmpnode.length != 1 || tmpnode.value[0] > 127) goto err;
++    fret = tmpnode.value[0];
+ 
+     goto exit;
+ 
+@@ -311,7 +295,8 @@ int es10c_euicc_memory_reset(struct euicc_ctx *ctx) {
+         goto err;
+     }
+ 
+-    fret = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
++    if (tmpnode.length != 1 || tmpnode.value[0] > 127) goto err;
++    fret = tmpnode.value[0];
+ 
+     goto exit;
+ 
+@@ -342,6 +327,7 @@ int es10c_get_eid(struct euicc_ctx *ctx, char **eidValue) {
+     unsigned resplen;
+ 
+     struct euicc_derutil_node tmpnode;
++    *eidValue = NULL;
+ 
+     reqlen = sizeof(ctx->apdu._internal.request_buffer.body);
+     if (euicc_derutil_pack(ctx->apdu._internal.request_buffer.body, &reqlen, &n_request)) {
+@@ -359,6 +345,10 @@ int es10c_get_eid(struct euicc_ctx *ctx, char **eidValue) {
+     if (euicc_derutil_unpack_find_tag(&tmpnode, 0x5A, tmpnode.value, tmpnode.length)) {
+         goto err;
+     }
++    if (tmpnode.length != 16) goto err;
++    for (uint32_t i = 0; i < tmpnode.length; i++) {
++        if ((tmpnode.value[i] >> 4) > 9 || (tmpnode.value[i] & 15) > 9) goto err;
++    }
+ 
+     *eidValue = malloc((tmpnode.length * 2) + 1);
+     if (*eidValue == NULL) {
+@@ -426,7 +416,8 @@ int es10c_set_nickname(struct euicc_ctx *ctx, const char *iccid, const char *pro
+         goto err;
+     }
+ 
+-    fret = euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length);
++    if (tmpnode.length != 1 || tmpnode.value[0] > 127) goto err;
++    fret = tmpnode.value[0];
+ 
+     goto exit;
+ 
+diff --git a/euicc/es10c.h b/euicc/es10c.h
+index 4f9064e..7b957e9 100644
+--- a/euicc/es10c.h
++++ b/euicc/es10c.h
+@@ -51,6 +51,15 @@ struct es10c_profile_info_list {
+     struct es10c_profile_info_list *next;
+ };
+ 
++enum es10c_inventory_error {
++    ES10C_INVENTORY_TRANSPORT_ERROR = -1,
++    ES10C_INVENTORY_PARSE_ERROR = -2,
++    ES10C_INVENTORY_ALLOCATION_ERROR = -3,
++};
++
++// A successful empty inventory is 0 with a NULL list. Every failure clears the list.
++int es10c_parse_profiles_info(const uint8_t *buffer, uint32_t length,
++                             struct es10c_profile_info_list **profileInfoList);
+ int es10c_get_profiles_info(struct euicc_ctx *ctx, struct es10c_profile_info_list **profileInfoList);
+ int es10c_enable_profile(struct euicc_ctx *ctx, const char *id, uint8_t refreshFlag);
+ int es10c_disable_profile(struct euicc_ctx *ctx, const char *id, uint8_t refreshFlag);
+diff --git a/euicc/es10c_ex.c b/euicc/es10c_ex.c
+index 59b154b..16f1a92 100644
+--- a/euicc/es10c_ex.c
++++ b/euicc/es10c_ex.c
+@@ -9,73 +9,89 @@
+ #include "derutil.h"
+ #include "hexutil.h"
+ 
+-static int _versiontype2str(char **out, const uint8_t *buffer, uint8_t buffer_len) {
+-    if (buffer_len != 3) {
+-        return -1;
+-    }
+-    return asprintf(out, "%d.%d.%d", buffer[0], buffer[1], buffer[2]);
++static int version_string(char **out, const struct euicc_derutil_node *node) {
++    if (node->length != 3) return -1;
++    // 255.255.255 plus a terminator; allocation errors are not missing versions.
++    *out = malloc(12);
++    if (*out == NULL) return -1;
++    return snprintf(*out, 12, "%u.%u.%u", node->value[0], node->value[1], node->value[2]) < 0 ? -1 : 0;
+ }
+ 
+-int es10c_ex_get_euiccinfo2(struct euicc_ctx *ctx, struct es10c_ex_euiccinfo2 *euiccinfo2) {
+-    int fret = 0;
+-    struct euicc_derutil_node n_request = {
+-        .tag = 0xBF22, // GetEuiccInfo2Request
+-    };
+-    uint32_t reqlen;
+-    uint8_t *respbuf = NULL;
+-    unsigned resplen;
+-
+-    struct euicc_derutil_node tmpnode, tmpchidnode, n_EUICCInfo2;
+-
+-    memset(euiccinfo2, 0, sizeof(struct es10c_ex_euiccinfo2));
++static int text_string(char **out, const struct euicc_derutil_node *node, uint32_t max_characters) {
++    if (euicc_derutil_validate_utf8(node->value, node->length, max_characters)) return -1;
++    *out = malloc((size_t) node->length + 1);
++    if (*out == NULL) return -1;
++    memcpy(*out, node->value, node->length);
++    (*out)[node->length] = '\0';
++    return 0;
++}
+ 
+-    reqlen = sizeof(ctx->apdu._internal.request_buffer.body);
+-    if (euicc_derutil_pack(ctx->apdu._internal.request_buffer.body, &reqlen, &n_request) < 0) {
+-        goto err;
++static int parse_card_resources(struct es10c_ex_euiccinfo2 *info, const struct euicc_derutil_node *node) {
++    struct euicc_derutil_node field;
++    unsigned seen = 0;
++    for (uint32_t offset = 0; offset < node->length; offset += field.self.length) {
++        if (euicc_derutil_unpack_first(&field, node->value + offset, node->length - offset)) return -1;
++        uint32_t *output = NULL;
++        unsigned flag = 0;
++        switch (field.tag) {
++        case 0x81: flag = 1; output = &info->extCardResource.installedApplication; break;
++        case 0x82: flag = 2; output = &info->extCardResource.freeNonVolatileMemory; break;
++        case 0x83: flag = 4; output = &info->extCardResource.freeVolatileMemory; break;
++        default: break;
++        }
++        if (output != NULL) {
++            if ((seen & flag) || field.length == 0 || field.length > sizeof(*output)) return -1;
++            // ETSI resource values are unsigned bytes, NOT signed/canonical DER INTEGERs.
++            // Decode directly into uint32_t so high-bit values agree on 32- and 64-bit ABIs.
++            for (uint32_t i = 0; i < field.length; i++) *output = (*output << 8) | field.value[i];
++        }
++        seen |= flag;
+     }
++    // This structure has no nullable resource fields. Never manufacture zero for an omission.
++    return seen == 7 ? 0 : -1;
++}
+ 
+-    if (es10x_command(ctx, &respbuf, &resplen, ctx->apdu._internal.request_buffer.body, reqlen) < 0) {
+-        goto err;
++static int parse_key_ids(char ***output, const struct euicc_derutil_node *node) {
++    struct euicc_derutil_node key;
++    uint32_t count = 0;
++    for (uint32_t offset = 0; offset < node->length; offset += key.self.length) {
++        if (euicc_derutil_unpack_first(&key, node->value + offset, node->length - offset) ||
++            key.tag != 0x04 || key.length == 0) return -1;
++        count++;
+     }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_EUICCInfo2, n_request.tag, respbuf, resplen) < 0) {
+-        goto err;
++    *output = calloc((size_t) count + 1, sizeof(char *));
++    if (*output == NULL) return -1;
++    count = 0;
++    for (uint32_t offset = 0; offset < node->length; offset += key.self.length) {
++        if (euicc_derutil_unpack_first(&key, node->value + offset, node->length - offset)) return -1;
++        (*output)[count] = malloc((size_t) key.length * 2 + 1);
++        if ((*output)[count] == NULL || euicc_hexutil_bin2hex((*output)[count], key.length * 2 + 1,
++            key.value, key.length) < 0) return -1;
++        count++;
+     }
++    return 0;
++}
+ 
+-    tmpnode.self.ptr = n_EUICCInfo2.value;
+-    tmpnode.self.length = 0;
+-    while (euicc_derutil_unpack_next(&tmpnode, &tmpnode, n_EUICCInfo2.value, n_EUICCInfo2.length) == 0) {
++int es10c_ex_parse_euiccinfo2(const uint8_t *buffer, uint32_t length, struct es10c_ex_euiccinfo2 *euiccinfo2) {
++    struct euicc_derutil_node root, tmpnode;
++    unsigned seen = 0;
++    if (euiccinfo2 == NULL) return -1;
++    memset(euiccinfo2, 0, sizeof(*euiccinfo2));
++    if (euicc_derutil_unpack_first(&root, buffer, length) || root.tag != 0xBF22 || root.self.length != length) goto err;
++    for (uint32_t offset = 0; offset < root.length; offset += tmpnode.self.length) {
++        if (euicc_derutil_unpack_first(&tmpnode, root.value + offset, root.length - offset)) goto err;
++        unsigned flag = 0;
++        char **version = NULL;
+         switch (tmpnode.tag) {
+-        case 0x81: // profileVersion
+-            _versiontype2str(&euiccinfo2->profileVersion, tmpnode.value, tmpnode.length);
+-            break;
+-        case 0x82: // svn
+-            _versiontype2str(&euiccinfo2->svn, tmpnode.value, tmpnode.length);
+-            break;
+-        case 0x83: // euiccFirmwareVer
+-            _versiontype2str(&euiccinfo2->euiccFirmwareVer, tmpnode.value, tmpnode.length);
+-            break;
+-        case 0x84: // extCardResource
+-            tmpchidnode.self.ptr = tmpnode.value;
+-            tmpchidnode.self.length = 0;
+-            while (euicc_derutil_unpack_next(&tmpchidnode, &tmpchidnode, tmpnode.value, tmpnode.length) == 0) {
+-                switch (tmpchidnode.tag) {
+-                case 0x81:
+-                    euiccinfo2->extCardResource.installedApplication =
+-                        euicc_derutil_convert_bin2long(tmpchidnode.value, tmpchidnode.length);
+-                    break;
+-                case 0x82:
+-                    euiccinfo2->extCardResource.freeNonVolatileMemory =
+-                        euicc_derutil_convert_bin2long(tmpchidnode.value, tmpchidnode.length);
+-                    break;
+-                case 0x83:
+-                    euiccinfo2->extCardResource.freeVolatileMemory =
+-                        euicc_derutil_convert_bin2long(tmpchidnode.value, tmpchidnode.length);
+-                    break;
+-                }
+-            }
++        case 0x81: flag = 1; version = &euiccinfo2->profileVersion; break;
++        case 0x82: flag = 2; version = &euiccinfo2->svn; break;
++        case 0x83: flag = 4; version = &euiccinfo2->euiccFirmwareVer; break;
++        case 0x84:
++            flag = 8;
++            if ((seen & flag) || parse_card_resources(euiccinfo2, &tmpnode)) goto err;
+             break;
+         case 0x85: { // uiccCapability
++            flag = 16;
+             static const char *desc[] = {"contactlessSupport",
+                                          "usimSupport",
+                                          "isimSupport",
+@@ -104,17 +120,14 @@ int es10c_ex_get_euiccinfo2(struct euicc_ctx *ctx, struct es10c_ex_euiccinfo2 *e
+                                          "suciCalculatorApi",
+                                          NULL};
+ 
+-            if (euicc_derutil_convert_bin2bits_str(&euiccinfo2->uiccCapability, tmpnode.value, tmpnode.length, desc)) {
++            if ((seen & flag) || euicc_derutil_convert_bin2bits_str(&euiccinfo2->uiccCapability, tmpnode.value, tmpnode.length, desc)) {
+                 goto err;
+             }
+         } break;
+-        case 0x86: // ts102241Version
+-            _versiontype2str(&euiccinfo2->ts102241Version, tmpnode.value, tmpnode.length);
+-            break;
+-        case 0x87: // globalplatformVersion
+-            _versiontype2str(&euiccinfo2->globalplatformVersion, tmpnode.value, tmpnode.length);
+-            break;
++        case 0x86: flag = 32; version = &euiccinfo2->ts102241Version; break;
++        case 0x87: flag = 64; version = &euiccinfo2->globalplatformVersion; break;
+         case 0x88: { // rspCapability
++            flag = 128;
+             static const char *desc[] = {"additionalProfile",
+                                          "crlSupport",
+                                          "rpmSupport",
+@@ -122,72 +135,21 @@ int es10c_ex_get_euiccinfo2(struct euicc_ctx *ctx, struct es10c_ex_euiccinfo2 *e
+                                          "deviceInfoExtensibilitySupport",
+                                          NULL};
+ 
+-            if (euicc_derutil_convert_bin2bits_str(&euiccinfo2->rspCapability, tmpnode.value, tmpnode.length, desc)) {
+-                goto err;
+-            }
+-        } break;
+-        case 0xA9: { // euiccCiPKIdListForVerification
+-            int count;
+-
+-            tmpchidnode.self.ptr = tmpnode.value;
+-            tmpchidnode.self.length = 0;
+-            count = 0;
+-            while (euicc_derutil_unpack_next(&tmpchidnode, &tmpchidnode, tmpnode.value, tmpnode.length) == 0) {
+-                count++;
+-            }
+-
+-            euiccinfo2->euiccCiPKIdListForVerification = malloc((count + 1) * sizeof(char *));
+-            if (!euiccinfo2->euiccCiPKIdListForVerification) {
+-                goto err;
+-            }
+-            memset(euiccinfo2->euiccCiPKIdListForVerification, 0, (count + 1) * sizeof(char *));
+-
+-            tmpchidnode.self.ptr = tmpnode.value;
+-            tmpchidnode.self.length = 0;
+-            count = 0;
+-            while (euicc_derutil_unpack_next(&tmpchidnode, &tmpchidnode, tmpnode.value, tmpnode.length) == 0) {
+-                euiccinfo2->euiccCiPKIdListForVerification[count] = malloc((tmpchidnode.length * 2 + 1) * sizeof(char));
+-                if (!euiccinfo2->euiccCiPKIdListForVerification[count]) {
+-                    goto err;
+-                }
+-
+-                euicc_hexutil_bin2hex(euiccinfo2->euiccCiPKIdListForVerification[count], tmpchidnode.length * 2 + 1,
+-                                      tmpchidnode.value, tmpchidnode.length);
+-                count++;
+-            }
+-        } break;
+-        case 0xAA: { // euiccCiPKIdListForSigning
+-            int count;
+-
+-            tmpchidnode.self.ptr = tmpnode.value;
+-            tmpchidnode.self.length = 0;
+-            count = 0;
+-            while (euicc_derutil_unpack_next(&tmpchidnode, &tmpchidnode, tmpnode.value, tmpnode.length) == 0) {
+-                count++;
+-            }
+-
+-            euiccinfo2->euiccCiPKIdListForSigning = malloc((count + 1) * sizeof(char *));
+-            if (!euiccinfo2->euiccCiPKIdListForSigning) {
++            if ((seen & flag) || euicc_derutil_convert_bin2bits_str(&euiccinfo2->rspCapability, tmpnode.value, tmpnode.length, desc)) {
+                 goto err;
+             }
+-            memset(euiccinfo2->euiccCiPKIdListForSigning, 0, (count + 1) * sizeof(char *));
+-
+-            tmpchidnode.self.ptr = tmpnode.value;
+-            tmpchidnode.self.length = 0;
+-            count = 0;
+-            while (euicc_derutil_unpack_next(&tmpchidnode, &tmpchidnode, tmpnode.value, tmpnode.length) == 0) {
+-                euiccinfo2->euiccCiPKIdListForSigning[count] = malloc((tmpchidnode.length * 2 + 1) * sizeof(char));
+-                if (!euiccinfo2->euiccCiPKIdListForSigning[count]) {
+-                    goto err;
+-                }
+-
+-                euicc_hexutil_bin2hex(euiccinfo2->euiccCiPKIdListForSigning[count], tmpchidnode.length * 2 + 1,
+-                                      tmpchidnode.value, tmpchidnode.length);
+-                count++;
+-            }
+         } break;
+-        case 0xAB: { // euiccCategory
+-            switch (euicc_derutil_convert_bin2long(tmpnode.value, tmpnode.length)) {
++        case 0xA9:
++            flag = 256;
++            if ((seen & flag) || parse_key_ids(&euiccinfo2->euiccCiPKIdListForVerification, &tmpnode)) goto err;
++            break;
++        case 0xAA:
++            flag = 512;
++            if ((seen & flag) || parse_key_ids(&euiccinfo2->euiccCiPKIdListForSigning, &tmpnode)) goto err;
++            break;
++        case 0x8B: { // euiccCategory: implicitly tagged INTEGER, not constructed AB.
++            flag = 1024;
++            switch (euicc_derutil_convert_integer2long(tmpnode.value, tmpnode.length)) {
+             case 1:
+                 euiccinfo2->euiccCategory = "basicEuicc";
+                 break;
+@@ -198,67 +160,72 @@ int es10c_ex_get_euiccinfo2(struct euicc_ctx *ctx, struct es10c_ex_euiccinfo2 *e
+                 euiccinfo2->euiccCategory = "contactlessEuicc";
+                 break;
+             case 0:
+-            default:
+                 euiccinfo2->euiccCategory = "other";
+                 break;
++            default: goto err;
+             }
+         } break;
+         case 0x99: { // forbiddenProfilePolicyRules
++            flag = 2048;
+             static const char *desc[] = {"pprUpdateControl", "ppr1", "ppr2", "ppr3", NULL};
+ 
+-            if (euicc_derutil_convert_bin2bits_str(&euiccinfo2->forbiddenProfilePolicyRules, tmpnode.value,
++            if ((seen & flag) || euicc_derutil_convert_bin2bits_str(&euiccinfo2->forbiddenProfilePolicyRules, tmpnode.value,
+                                                    tmpnode.length, desc)) {
+                 goto err;
+             }
+         } break;
+-        case 0x04: // ppVersion
+-            _versiontype2str(&euiccinfo2->ppVersion, tmpnode.value, tmpnode.length);
+-            break;
++        case 0x04: flag = 4096; version = &euiccinfo2->ppVersion; break;
+         case 0x0C: // sasAcreditationNumber
+-            euiccinfo2->sasAcreditationNumber = malloc(tmpnode.length + 1);
+-            if (!euiccinfo2->sasAcreditationNumber) {
+-                goto err;
+-            }
+-            memcpy(euiccinfo2->sasAcreditationNumber, tmpnode.value, tmpnode.length);
+-            euiccinfo2->sasAcreditationNumber[tmpnode.length] = 0;
++            flag = 8192;
++            if ((seen & flag) || text_string(&euiccinfo2->sasAcreditationNumber, &tmpnode, 64)) goto err;
+             break;
+-        case 0xAC: // certificationDataObject
+-            tmpchidnode.self.ptr = tmpnode.value;
+-            tmpchidnode.self.length = 0;
+-            while (euicc_derutil_unpack_next(&tmpchidnode, &tmpchidnode, tmpnode.value, tmpnode.length) == 0) {
+-                switch (tmpchidnode.tag) {
+-                case 0x80:
+-                    euiccinfo2->certificationDataObject.platformLabel = malloc(tmpchidnode.length + 1);
+-                    if (!euiccinfo2->certificationDataObject.platformLabel) {
+-                        goto err;
+-                    }
+-                    memcpy(euiccinfo2->certificationDataObject.platformLabel, tmpchidnode.value, tmpchidnode.length);
+-                    euiccinfo2->certificationDataObject.platformLabel[tmpchidnode.length] = 0;
+-                    break;
+-                case 0x81:
+-                    euiccinfo2->certificationDataObject.discoveryBaseURL = malloc(tmpchidnode.length + 1);
+-                    if (!euiccinfo2->certificationDataObject.discoveryBaseURL) {
+-                        goto err;
+-                    }
+-                    memcpy(euiccinfo2->certificationDataObject.discoveryBaseURL, tmpchidnode.value, tmpchidnode.length);
+-                    euiccinfo2->certificationDataObject.discoveryBaseURL[tmpchidnode.length] = 0;
+-                    break;
++        case 0xAC: { // certificationDataObject
++            flag = 16384;
++            if (seen & flag) goto err;
++            struct euicc_derutil_node field;
++            unsigned inner_seen = 0;
++            for (uint32_t inner = 0; inner < tmpnode.length; inner += field.self.length) {
++                if (euicc_derutil_unpack_first(&field, tmpnode.value + inner, tmpnode.length - inner)) goto err;
++                char **text = NULL;
++                unsigned inner_flag = 0;
++                if (field.tag == 0x80) { inner_flag = 1; text = &euiccinfo2->certificationDataObject.platformLabel; }
++                if (field.tag == 0x81) { inner_flag = 2; text = &euiccinfo2->certificationDataObject.discoveryBaseURL; }
++                if (text != NULL) {
++                    if ((inner_seen & inner_flag) || text_string(text, &field, UINT32_MAX)) goto err;
+                 }
++                inner_seen |= inner_flag;
+             }
++            if (inner_seen != 3) goto err;
+             break;
+         }
++        default: break; // Complete unknown optional TLVs are not invented metadata.
++        }
++        if (seen & flag) goto err;
++        seen |= flag;
++        if (version != NULL && version_string(version, &tmpnode)) goto err;
+     }
+-
+-    fret = 0;
+-    goto exit;
+-
++    const unsigned required = 1 | 2 | 4 | 8 | 16 | 128 | 256 | 512 | 4096 | 8192;
++    if ((seen & required) != required) goto err;
++    return 0;
+ err:
+-    fret = -1;
+     es10c_ex_euiccinfo2_free(euiccinfo2);
+-exit:
+-    free(respbuf);
+-    respbuf = NULL;
+-    return fret;
++    return -1;
++}
++
++int es10c_ex_get_euiccinfo2(struct euicc_ctx *ctx, struct es10c_ex_euiccinfo2 *euiccinfo2) {
++    if (ctx == NULL || euiccinfo2 == NULL) return -1;
++    memset(euiccinfo2, 0, sizeof(*euiccinfo2));
++    struct euicc_derutil_node request = {.tag = 0xBF22};
++    uint32_t request_length = sizeof(ctx->apdu._internal.request_buffer.body);
++    uint8_t *response = NULL;
++    unsigned length = 0;
++    int result = -1;
++    if (euicc_derutil_pack(ctx->apdu._internal.request_buffer.body, &request_length, &request)) return -1;
++    if (es10x_command(ctx, &response, &length, ctx->apdu._internal.request_buffer.body, request_length) >= 0) {
++        result = es10c_ex_parse_euiccinfo2(response, length, euiccinfo2);
++    }
++    free(response);
++    return result;
+ }
+ 
+ void es10c_ex_euiccinfo2_free(struct es10c_ex_euiccinfo2 *euiccinfo2) {
+diff --git a/euicc/es10c_ex.h b/euicc/es10c_ex.h
+index 99a9757..78df067 100644
+--- a/euicc/es10c_ex.h
++++ b/euicc/es10c_ex.h
+@@ -28,4 +28,5 @@ struct es10c_ex_euiccinfo2 {
+ };
+ 
+ int es10c_ex_get_euiccinfo2(struct euicc_ctx *ctx, struct es10c_ex_euiccinfo2 *euiccinfo2);
++int es10c_ex_parse_euiccinfo2(const uint8_t *buffer, uint32_t length, struct es10c_ex_euiccinfo2 *euiccinfo2);
+ void es10c_ex_euiccinfo2_free(struct es10c_ex_euiccinfo2 *euiccinfo2);
+diff --git a/euicc/es8p.c b/euicc/es8p.c
+index bfffef6..01dcd8f 100644
+--- a/euicc/es8p.c
++++ b/euicc/es8p.c
+@@ -35,14 +35,16 @@ static int es8p_metadata_parse_access_rules(struct es8p_metadata_access_rule **a
+     n_ref_ar_do_entry.self.length = 0;
+ 
+     // Each 0xBF76 tag may contain multiple REF-AR-DO (0xE2) entries
+-    while (euicc_derutil_unpack_next(&n_ref_ar_do_entry, &n_ref_ar_do_entry, buffer, buffer_len) == 0) {
++    for (uint32_t offset = 0; offset < buffer_len; offset += n_ref_ar_do_entry.self.length) {
++        if (euicc_derutil_unpack_first(&n_ref_ar_do_entry, buffer + offset, buffer_len - offset)) goto err;
+         struct euicc_derutil_node n_ref_ar_do_child = {0};
+         struct euicc_derutil_node n_ref_do_child = {0};
+         struct euicc_derutil_node n_ref_do = {0};
+         int found_ref_do = 0;
++        int found_ar_do = 0;
+ 
+         if (n_ref_ar_do_entry.tag != 0xE2) {
+-            continue;
++            goto err;
+         }
+ 
+         rule = calloc(1, sizeof(*rule));
+@@ -54,9 +56,9 @@ static int es8p_metadata_parse_access_rules(struct es8p_metadata_access_rule **a
+         n_ref_ar_do_child.self.length = 0;
+ 
+         // Each REF-AR-DO must contain EXACTLY 1 REF-DO (0xE1)
+-        while (euicc_derutil_unpack_next(&n_ref_ar_do_child, &n_ref_ar_do_child, n_ref_ar_do_entry.value,
+-                                         n_ref_ar_do_entry.length)
+-               == 0) {
++        for (uint32_t inner = 0; inner < n_ref_ar_do_entry.length; inner += n_ref_ar_do_child.self.length) {
++            if (euicc_derutil_unpack_first(&n_ref_ar_do_child, n_ref_ar_do_entry.value + inner,
++                                           n_ref_ar_do_entry.length - inner)) goto err;
+             if (n_ref_ar_do_child.tag == 0xE1) {
+                 if (found_ref_do) {
+                     // We can't have multiple REF-DO's per REF-AR-DO
+@@ -65,11 +67,22 @@ static int es8p_metadata_parse_access_rules(struct es8p_metadata_access_rule **a
+                     n_ref_do = n_ref_ar_do_child;
+                     found_ref_do = 1;
+                 }
++            } else if (n_ref_ar_do_child.tag == 0xE3) {
++                struct euicc_derutil_node permission;
++                if (found_ar_do || euicc_derutil_unpack_first(&permission, n_ref_ar_do_child.value,
++                    n_ref_ar_do_child.length) || permission.tag != 0xDB || permission.length != 8 ||
++                    permission.self.length != n_ref_ar_do_child.length) goto err;
++                for (uint32_t i = 0; i < permission.length; i++) {
++                    rule->accessType = (rule->accessType << 8) | permission.value[i];
++                }
++                found_ar_do = 1;
++            } else {
++                goto err;
+             }
+         }
+ 
+         // If we don't find REF-DO, abort
+-        if (!found_ref_do) {
++        if (!found_ref_do || !found_ar_do) {
+             goto err;
+         }
+ 
+@@ -78,11 +91,12 @@ static int es8p_metadata_parse_access_rules(struct es8p_metadata_access_rule **a
+ 
+         // Now we have REF-DO, each MUST contain a 0xC1 (cert hash)
+         // Optionally, a 0xCA (package name)
+-        while (euicc_derutil_unpack_next(&n_ref_do_child, &n_ref_do_child, n_ref_do.value, n_ref_do.length) == 0) {
++        for (uint32_t inner = 0; inner < n_ref_do.length; inner += n_ref_do_child.self.length) {
++            if (euicc_derutil_unpack_first(&n_ref_do_child, n_ref_do.value + inner, n_ref_do.length - inner)) goto err;
+             switch (n_ref_do_child.tag) {
+             case 0xC1:
+                 // There can only be one 0xC1 (cert hash) per REF-DO
+-                if (rule->certificateHash) {
++                if (rule->certificateHash || (n_ref_do_child.length != 20 && n_ref_do_child.length != 32)) {
+                     goto err;
+                 }
+ 
+@@ -99,7 +113,8 @@ static int es8p_metadata_parse_access_rules(struct es8p_metadata_access_rule **a
+                 break;
+             case 0xCA:
+                 // There can only be one 0xCA (package name)
+-                if (rule->packageName) {
++                if (rule->packageName || n_ref_do_child.length > 127 ||
++                    euicc_derutil_validate_utf8(n_ref_do_child.value, n_ref_do_child.length, 127)) {
+                     goto err;
+                 }
+ 
+@@ -111,6 +126,9 @@ static int es8p_metadata_parse_access_rules(struct es8p_metadata_access_rule **a
+                 memcpy(rule->packageName, n_ref_do_child.value, n_ref_do_child.length);
+                 rule->packageName[n_ref_do_child.length] = '\0';
+                 break;
++            default:
++                // An unrecognised selector cannot truthfully be represented by Android access rules.
++                goto err;
+             }
+         }
+ 
+@@ -143,25 +161,22 @@ err:
+ int es8p_metadata_parse(struct es8p_metadata **stru_metadata, const char *b64_Metadata) {
+     int ret;
+     uint8_t *metadata = NULL;
+-    int metadata_len = 0;
++    uint32_t metadata_len = 0;
+     struct euicc_derutil_node n_metadata, n_iter;
+     struct es8p_metadata *p = NULL;
+ 
++    if (stru_metadata == NULL) return -1;
+     *stru_metadata = NULL;
+ 
+     memset(&n_metadata, 0x00, sizeof(n_metadata));
+     memset(&n_iter, 0x00, sizeof(n_iter));
+ 
+-    metadata = malloc(euicc_base64_decode_len(b64_Metadata));
+-    if (!metadata) {
++    if (euicc_base64_decode_alloc(&metadata, &metadata_len, b64_Metadata) < 0) {
+         goto err;
+     }
+ 
+-    if ((metadata_len = euicc_base64_decode(metadata, b64_Metadata)) < 0) {
+-        goto err;
+-    }
+-
+-    if (euicc_derutil_unpack_find_tag(&n_metadata, 0xBF25, metadata, metadata_len) < 0) {
++    if (euicc_derutil_unpack_first(&n_metadata, metadata, metadata_len) < 0 || n_metadata.tag != 0xBF25 ||
++        n_metadata.self.length != (uint32_t) metadata_len) {
+         goto err;
+     }
+ 
+@@ -174,73 +189,70 @@ int es8p_metadata_parse(struct es8p_metadata **stru_metadata, const char *b64_Me
+     n_iter.self.ptr = n_metadata.value;
+     n_iter.self.length = 0;
+ 
+-    p->profileClass = ES10C_PROFILE_CLASS_NULL;
++    // This DEFAULT is specific to StoreMetadataRequest, not ProfileInfo inventory.
++    p->profileClass = ES10C_PROFILE_CLASS_OPERATIONAL;
+     p->iconType = ES10C_ICON_TYPE_NULL;
+ 
+-    while (euicc_derutil_unpack_next(&n_iter, &n_iter, n_metadata.value, n_metadata.length) == 0) {
+-        int tmplong;
++    unsigned seen = 0;
++    for (uint32_t offset = 0; offset < n_metadata.length; offset += n_iter.self.length) {
++        if (euicc_derutil_unpack_first(&n_iter, n_metadata.value + offset, n_metadata.length - offset)) goto err;
++        unsigned flag = 0;
++        char **text = NULL;
+         switch (n_iter.tag) {
+         case 0x5A:
+-            euicc_hexutil_bin2gsmbcd(p->iccid, sizeof(p->iccid), n_iter.value, n_iter.length);
++            flag = 1;
++            if (n_iter.length != 10 || euicc_hexutil_bin2gsmbcd(p->iccid, sizeof(p->iccid), n_iter.value, n_iter.length) <= 0) goto err;
++            for (const char *digit = p->iccid; *digit; digit++) {
++                if (*digit < '0' || *digit > '9') goto err;
++            }
+             break;
+         case 0x91:
+-            p->serviceProviderName = malloc(n_iter.length + 1);
+-            if (p->serviceProviderName) {
+-                memcpy(p->serviceProviderName, n_iter.value, n_iter.length);
+-                p->serviceProviderName[n_iter.length] = '\0';
+-            }
++            flag = 2;
++            text = &p->serviceProviderName;
+             break;
+         case 0x92:
+-            p->profileName = malloc(n_iter.length + 1);
+-            if (p->profileName) {
+-                memcpy(p->profileName, n_iter.value, n_iter.length);
+-                p->profileName[n_iter.length] = '\0';
+-            }
++            flag = 4;
++            text = &p->profileName;
+             break;
+         case 0x93:
+-            tmplong = euicc_derutil_convert_bin2long(n_iter.value, n_iter.length);
+-            switch (tmplong) {
+-            case ES10C_ICON_TYPE_JPEG:
+-            case ES10C_ICON_TYPE_PNG:
+-                p->iconType = tmplong;
+-                break;
+-            default:
+-                p->iconType = ES10C_ICON_TYPE_UNDEFINED;
+-                break;
+-            }
++            flag = 8;
++            if (n_iter.length != 1 || n_iter.value[0] > ES10C_ICON_TYPE_PNG) goto err;
++            p->iconType = n_iter.value[0];
+             break;
+         case 0x94:
++            flag = 16;
++            if ((seen & flag) || n_iter.length > 1024) goto err;
+             p->icon = malloc(euicc_base64_encode_len(n_iter.length));
+-            if (p->icon) {
+-                euicc_base64_encode(p->icon, n_iter.value, n_iter.length);
+-            }
++            if (p->icon == NULL || euicc_base64_encode(p->icon, n_iter.value, n_iter.length) < 0) goto err;
+             break;
+         case 0x95:
+-            tmplong = euicc_derutil_convert_bin2long(n_iter.value, n_iter.length);
+-            switch (tmplong) {
+-            case ES10C_PROFILE_CLASS_TEST:
+-            case ES10C_PROFILE_CLASS_PROVISIONING:
+-            case ES10C_PROFILE_CLASS_OPERATIONAL:
+-                p->profileClass = tmplong;
+-                break;
+-            default:
+-                p->profileClass = ES10C_PROFILE_CLASS_UNDEFINED;
+-                break;
+-            }
++            flag = 32;
++            if (n_iter.length != 1 || n_iter.value[0] > ES10C_PROFILE_CLASS_OPERATIONAL) goto err;
++            p->profileClass = n_iter.value[0];
+             break;
+         case 0xBF76:
++            flag = 64;
++            if (seen & flag) goto err;
+             // Android's extension, AR-DO in profile metadata
+             if (es8p_metadata_parse_access_rules(&p->accessRules, n_iter.value, n_iter.length) < 0) {
+                 goto err;
+             }
+             break;
+-        case 0xB6:
+-        case 0xB7:
+-        case 0x99:
+-            euicc_apdu_unhandled_tag_print(NULL, &n_iter); // Assuming logging is not needed here
++        default:
++            // Unsupported optional metadata is not invented or logged.
+             break;
+         }
++        if (seen & flag) goto err;
++        seen |= flag;
++        if (text != NULL) {
++            if (euicc_derutil_validate_utf8(n_iter.value, n_iter.length, n_iter.tag == 0x91 ? 32 : 64)) goto err;
++            *text = malloc(n_iter.length + 1);
++            if (*text == NULL) goto err;
++            memcpy(*text, n_iter.value, n_iter.length);
++            (*text)[n_iter.length] = '\0';
++        }
+     }
++    if ((seen & 7) != 7 || ((seen & 16) && !(seen & 8))) goto err;
+ 
+     *stru_metadata = p;
+     ret = 0;
+diff --git a/euicc/es8p.h b/euicc/es8p.h
+index cc2cb4a..163c205 100644
+--- a/euicc/es8p.h
++++ b/euicc/es8p.h
+@@ -29,6 +29,7 @@ struct es8p_metadata {
+ struct es8p_metadata_access_rule {
+     char *certificateHash;
+     char *packageName;
++    uint64_t accessType;
+     struct es8p_metadata_access_rule *next;
+ };
+ 
+diff --git a/euicc/es9p.c b/euicc/es9p.c
+index 93df300..931a5a5 100644
+--- a/euicc/es9p.c
++++ b/euicc/es9p.c
+@@ -1,6 +1,7 @@
+ #include "es9p.h"
+ #include "es9p_errors.h"
+-#include "logger.h"
++#include "base64.h"
++#include "derutil.h"
+ 
+ #include <stdlib.h>
+ #include <string.h>
+@@ -14,244 +15,255 @@ static const char *lpa_header[] = {
+     NULL,
+ };
+ 
+-static void es9p_base64_trim(char *str) {
+-    char *p = str;
++static int es9p_base64_trim(char *str) {
++    if (str == NULL) return -1;
++    char *write = str;
++    for (const char *read = str; *read; read++) {
++        if (*read != '\n' && *read != '\r' && *read != ' ' && *read != '\t') *write++ = *read;
++    }
++    *write = '\0';
++    uint32_t length = 0;
++    return euicc_base64_validate(str, &length) || length == 0 ? -1 : 0;
++}
+ 
+-    while (*p) {
+-        if (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t') {
+-            memmove(p, p + 1, strlen(p));
++static int es9p_valid_address(const char *address) {
++    if (address == NULL) return 0;
++    size_t length = strnlen(address, 254);
++    if (length == 0 || length > 253) return 0;
++    size_t label = 0;
++    for (size_t i = 0; i < length; i++) {
++        unsigned char c = address[i];
++        if (c == '.') {
++            if (label == 0 || address[i - 1] == '-') return 0;
++            label = 0;
+         } else {
+-            p++;
++            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                  (c >= '0' && c <= '9') || (c == '-' && label > 0)) || ++label > 63) return 0;
+         }
+     }
++    return label > 0 && address[length - 1] != '-';
+ }
+ 
+-static int es9p_trans_ex(struct euicc_ctx *ctx, const char *url, const char *url_postfix, uint32_t *rcode,
+-                         char **str_rx, const char *str_tx) {
+-    int fret = 0;
+-    uint32_t rcode_mearged;
+-    uint8_t *rbuf = NULL;
+-    uint32_t rlen;
+-    char *full_url = NULL;
+-    const char *url_prefix = "https://";
+-
+-    if (!ctx->http.interface) {
+-        goto err;
+-    }
+-
+-    full_url = malloc(strlen(url_prefix) + strlen(url) + strlen(url_postfix) + 1);
+-    if (full_url == NULL) {
+-        goto err;
+-    }
+-
+-    full_url[0] = '\0';
+-    strcat(full_url, url_prefix);
+-    strcat(full_url, url);
+-    strcat(full_url, url_postfix);
+-
+-    euicc_http_request_print(ctx->http.log_fp, full_url, str_tx);
+-
+-    if (ctx->http.interface->transmit(ctx, full_url, &rcode_mearged, &rbuf, &rlen, (const uint8_t *)str_tx,
+-                                      strlen(str_tx), lpa_header)
+-        < 0) {
+-        goto err;
++static int es9p_valid_transaction(const char *transaction) {
++    if (transaction == NULL) return 0;
++    size_t length = strnlen(transaction, 33);
++    if (length == 0 || length > 32 || (length & 1)) return 0;
++    for (size_t i = 0; i < length; i++) {
++        char c = transaction[i];
++        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) return 0;
+     }
++    return 1;
++}
+ 
+-    euicc_http_response_print(ctx->http.log_fp, rcode_mearged, (char *)rbuf);
+-
+-    free(full_url);
+-    full_url = NULL;
+-
+-    *str_rx = malloc(rlen + 1);
+-    if (*str_rx == NULL) {
+-        goto err;
+-    }
+-    memcpy(*str_rx, rbuf, rlen);
+-    (*str_rx)[rlen] = '\0';
+-
+-    free(rbuf);
+-    rbuf = NULL;
+-
+-    *rcode = rcode_mearged;
+-
+-    fret = 0;
+-    goto exit;
+-
+-err:
+-    fret = -1;
+-exit:
++static int es9p_trans_ex(struct euicc_ctx *ctx, const char *url, const char *postfix, uint32_t *rcode,
++                         char **str_rx, const char *str_tx) {
++    uint8_t *response = NULL;
++    uint32_t length = 0, code = 0;
++    char *full_url = NULL;
++    int result = -1;
++    *str_rx = NULL;
++    *rcode = 0;
++    if (ctx->http.interface == NULL || ctx->http.interface->transmit == NULL || !es9p_valid_address(url)) return -1;
++    size_t tx_length = strnlen(str_tx, 32 * 1024 * 1024U + 1);
++    if (tx_length > 32 * 1024 * 1024U) return -1;
++    size_t url_length = strlen("https://") + strlen(url) + strlen(postfix) + 1;
++    full_url = malloc(url_length);
++    if (full_url == NULL) goto out;
++    snprintf(full_url, url_length, "https://%s%s", url, postfix);
++    if (ctx->http.interface->transmit(ctx, full_url, &code, &response, &length,
++        (const uint8_t *) str_tx, tx_length, lpa_header) < 0) goto out;
++    if (length > 32 * 1024 * 1024U || (length > 0 && response == NULL) ||
++        (length > 0 && memchr(response, 0, length)) || code < 100 || code > 599) goto out;
++    *str_rx = malloc((size_t) length + 1);
++    if (*str_rx == NULL) goto out;
++    if (length > 0) memcpy(*str_rx, response, length);
++    (*str_rx)[length] = '\0';
++    *rcode = code;
++    result = 0;
++out:
+     free(full_url);
+-    free(rbuf);
+-    return fret;
++    free(response); // Includes partial buffers returned with a transport failure.
++    return result;
+ }
+ 
+-static int es9p_trans_json(struct euicc_ctx *ctx, const char *smdp, const char *api, const char *ikey[],
+-                           const char *idata[], const char *okey[], const char *oobj, void **optr[]) {
+-    int fret = 0;
+-    cJSON *sjroot = NULL;
+-    char *sbuf = NULL;
+-    uint32_t rcode;
+-    char *rbuf = NULL;
+-    cJSON *rjroot = NULL, *rjheader = NULL, *rjfunctionExecutionStatus = NULL;
+-
+-    strncpy(ctx->http.status.reasonCode, "0.0.0", sizeof(ctx->http.status.reasonCode));
+-    strncpy(ctx->http.status.subjectCode, "0.0.0", sizeof(ctx->http.status.subjectCode));
+-    strncpy(ctx->http.status.subjectIdentifier, "unknown", sizeof(ctx->http.status.subjectIdentifier));
+-    strncpy(ctx->http.status.message, "unknown", sizeof(ctx->http.status.message));
+-
+-    if (!(sjroot = cJSON_CreateObject())) {
+-        goto err;
+-    }
+-
+-    for (int i = 0; ikey[i] != NULL; i++) {
+-        if (!cJSON_AddStringOrNullToObject(sjroot, ikey[i], idata[i])) {
+-            goto err;
++static int unique_object(const cJSON *object) {
++    if (!cJSON_IsObject(object)) return 0;
++    unsigned count = 0;
++    for (const cJSON *item = object->child; item != NULL; item = item->next) {
++        if (item->string == NULL || ++count > 64) return 0;
++        for (const cJSON *prior = object->child; prior != item; prior = prior->next) {
++            if (!strcmp(prior->string, item->string)) return 0;
+         }
+     }
++    return 1;
++}
+ 
+-    if (!(sbuf = cJSON_PrintUnformatted(sjroot))) {
+-        goto err;
+-    }
+-    cJSON_Delete(sjroot);
+-    sjroot = NULL;
+-
+-    if (es9p_trans_ex(ctx, smdp, api, &rcode, &rbuf, sbuf) < 0) {
+-        strncpy(ctx->http.status.reasonCode, "0.0.0", sizeof(ctx->http.status.reasonCode));
+-        strncpy(ctx->http.status.subjectCode, "0.0.0", sizeof(ctx->http.status.subjectCode));
+-        strncpy(ctx->http.status.subjectIdentifier, "unknown", sizeof(ctx->http.status.subjectIdentifier));
+-        strncpy(ctx->http.status.message, "HTTP transport failed", sizeof(ctx->http.status.message));
+-        goto err;
+-    }
+-    cJSON_free(sbuf);
+-    sbuf = NULL;
+-
+-    if (rcode / 100 != 2) {
+-        strncpy(ctx->http.status.reasonCode, "0.0.0", sizeof(ctx->http.status.reasonCode));
+-        strncpy(ctx->http.status.subjectCode, "0.0.0", sizeof(ctx->http.status.subjectCode));
+-        snprintf(ctx->http.status.subjectIdentifier, sizeof(ctx->http.status.subjectIdentifier), "%d", rcode);
+-        strncpy(ctx->http.status.message, "HTTP status code error", sizeof(ctx->http.status.message));
+-        goto err;
+-    }
+-
+-    if (!okey) {
+-        fret = 0;
+-        goto exit;
+-    }
+-
+-    if (!(rjroot = cJSON_Parse((const char *)rbuf))) {
+-        strncpy(ctx->http.status.reasonCode, "0.0.0", sizeof(ctx->http.status.reasonCode));
+-        strncpy(ctx->http.status.subjectCode, "0.0.0", sizeof(ctx->http.status.subjectCode));
+-        strncpy(ctx->http.status.subjectIdentifier, "root", sizeof(ctx->http.status.subjectIdentifier));
+-        strncpy(ctx->http.status.message, "Not JSON", sizeof(ctx->http.status.message));
+-        goto err;
+-    }
+-    free(rbuf);
+-    rbuf = NULL;
+-
+-    if (!cJSON_IsObject(rjroot)) {
+-        strncpy(ctx->http.status.reasonCode, "0.0.0", sizeof(ctx->http.status.reasonCode));
+-        strncpy(ctx->http.status.subjectCode, "0.0.0", sizeof(ctx->http.status.subjectCode));
+-        strncpy(ctx->http.status.subjectIdentifier, "root", sizeof(ctx->http.status.subjectIdentifier));
+-        strncpy(ctx->http.status.message, "Not Object", sizeof(ctx->http.status.message));
+-        goto err;
+-    }
+-
+-    if (!cJSON_HasObjectItem(rjroot, "header")) {
+-        strncpy(ctx->http.status.reasonCode, "0.0.0", sizeof(ctx->http.status.reasonCode));
+-        strncpy(ctx->http.status.subjectCode, "0.0.0", sizeof(ctx->http.status.subjectCode));
+-        strncpy(ctx->http.status.subjectIdentifier, "header", sizeof(ctx->http.status.subjectIdentifier));
+-        strncpy(ctx->http.status.message, "Critical object missing", sizeof(ctx->http.status.message));
+-        goto err;
+-    }
+-
+-    rjheader = cJSON_GetObjectItem(rjroot, "header");
+-
+-    if (!cJSON_HasObjectItem(rjheader, "functionExecutionStatus")) {
+-        strncpy(ctx->http.status.reasonCode, "0.0.0", sizeof(ctx->http.status.reasonCode));
+-        strncpy(ctx->http.status.subjectCode, "0.0.0", sizeof(ctx->http.status.subjectCode));
+-        strncpy(ctx->http.status.subjectIdentifier, "functionExecutionStatus",
+-                sizeof(ctx->http.status.subjectIdentifier));
+-        strncpy(ctx->http.status.message, "Critical object missing", sizeof(ctx->http.status.message));
+-        goto err;
++// cJSON accepts control whitespace, raw control characters, noncanonical numbers and
++// embedded escaped NUL. Reject these before it can truncate a protocol string/key.
++static int valid_json_text(const char *text) {
++    size_t length = strlen(text);
++    if (euicc_derutil_validate_utf8((const uint8_t *) text, length, UINT32_MAX)) return 0;
++    int in_string = 0;
++    for (size_t i = 0; i < length; i++) {
++        unsigned char c = text[i];
++        if (c == '"') { in_string = !in_string; continue; }
++        if (in_string) {
++            if (c < 0x20) return 0;
++            if (c == '\\') {
++                if (++i == length) return 0;
++                if (text[i] == 'u') {
++                    unsigned value = 0;
++                    for (unsigned j = 0; j < 4; j++) {
++                        if (++i == length) return 0;
++                        c = text[i];
++                        unsigned digit;
++                        if (c >= '0' && c <= '9') digit = c - '0';
++                        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
++                        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
++                        else return 0;
++                        value = (value << 4) | digit;
++                    }
++                    if (value == 0) return 0;
++                } else if (strchr("\"\\/bfnrt", text[i]) == NULL) return 0;
++            }
++        } else {
++            if ((c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c >= 0x80) return 0;
++            if (c == '-' || (c >= '0' && c <= '9')) {
++                size_t p = i;
++                if (text[p] == '-') p++;
++                if (p == length || text[p] < '0' || text[p] > '9') return 0;
++                if (text[p] == '0') p++;
++                else while (p < length && text[p] >= '0' && text[p] <= '9') p++;
++                if (p < length && text[p] == '.') {
++                    if (++p == length || text[p] < '0' || text[p] > '9') return 0;
++                    while (p < length && text[p] >= '0' && text[p] <= '9') p++;
++                }
++                if (p < length && (text[p] == 'e' || text[p] == 'E')) {
++                    p++;
++                    if (p < length && (text[p] == '+' || text[p] == '-')) p++;
++                    if (p == length || text[p] < '0' || text[p] > '9') return 0;
++                    while (p < length && text[p] >= '0' && text[p] <= '9') p++;
++                }
++                if (p < length && strchr(" \t\r\n,}]", text[p]) == NULL) return 0;
++                i = p - 1;
++            }
++        }
+     }
++    return !in_string;
++}
+ 
+-    rjfunctionExecutionStatus = cJSON_GetObjectItem(rjheader, "functionExecutionStatus");
+-
+-    if (cJSON_HasObjectItem(rjfunctionExecutionStatus, "statusCodeData")) {
+-        cJSON *statusCodeData = cJSON_GetObjectItem(rjfunctionExecutionStatus, "statusCodeData");
+-
+-        if (cJSON_HasObjectItem(statusCodeData, "reasonCode")
+-            && cJSON_IsString(cJSON_GetObjectItem(statusCodeData, "reasonCode"))) {
+-            snprintf(ctx->http.status.reasonCode, sizeof(ctx->http.status.reasonCode), "%s",
+-                     cJSON_GetObjectItem(statusCodeData, "reasonCode")->valuestring);
+-        }
+-        if (cJSON_HasObjectItem(statusCodeData, "subjectCode")
+-            && cJSON_IsString(cJSON_GetObjectItem(statusCodeData, "subjectCode"))) {
+-            snprintf(ctx->http.status.subjectCode, sizeof(ctx->http.status.subjectCode), "%s",
+-                     cJSON_GetObjectItem(statusCodeData, "subjectCode")->valuestring);
++static int execution_success(struct euicc_ctx *ctx, const cJSON *root) {
++    const cJSON *header = cJSON_GetObjectItemCaseSensitive(root, "header");
++    const cJSON *execution = cJSON_GetObjectItemCaseSensitive(header, "functionExecutionStatus");
++    const cJSON *status = cJSON_GetObjectItemCaseSensitive(execution, "status");
++    const cJSON *data = cJSON_GetObjectItemCaseSensitive(execution, "statusCodeData");
++    if (!unique_object(header) || !unique_object(execution) || !cJSON_IsString(status) || status->valuestring == NULL) return 0;
++    if (data != NULL) {
++        if (!unique_object(data)) return 0;
++        const char *names[] = {"reasonCode", "subjectCode", "subjectIdentifier", "message"};
++        char *outputs[] = {ctx->http.status.reasonCode, ctx->http.status.subjectCode,
++                          ctx->http.status.subjectIdentifier, ctx->http.status.message};
++        size_t sizes[] = {sizeof(ctx->http.status.reasonCode), sizeof(ctx->http.status.subjectCode),
++                          sizeof(ctx->http.status.subjectIdentifier), sizeof(ctx->http.status.message)};
++        for (unsigned i = 0; i < 4; i++) {
++            const cJSON *item = cJSON_GetObjectItemCaseSensitive(data, names[i]);
++            if (item == NULL) continue;
++            if (!cJSON_IsString(item) || item->valuestring == NULL) return 0;
++            snprintf(outputs[i], sizes[i], "%s", item->valuestring);
+         }
+-        if (cJSON_HasObjectItem(statusCodeData, "subjectIdentifier")
+-            && cJSON_IsString(cJSON_GetObjectItem(statusCodeData, "subjectIdentifier"))) {
+-            snprintf(ctx->http.status.subjectIdentifier, sizeof(ctx->http.status.subjectIdentifier), "%s",
+-                     cJSON_GetObjectItem(statusCodeData, "subjectIdentifier")->valuestring);
+-        }
+-        if (cJSON_HasObjectItem(statusCodeData, "message")
+-            && cJSON_IsString(cJSON_GetObjectItem(statusCodeData, "message"))) {
+-            snprintf(ctx->http.status.message, sizeof(ctx->http.status.message), "%s",
+-                     cJSON_GetObjectItem(statusCodeData, "message")->valuestring);
+-        } else {
++        if (cJSON_GetObjectItemCaseSensitive(data, "message") == NULL) {
+             const char *message = es9p_error_message(ctx->http.status.subjectCode, ctx->http.status.reasonCode);
+-            if (message != NULL) {
+-                snprintf(ctx->http.status.message, sizeof(ctx->http.status.message), "%s", message);
+-            } else {
+-                snprintf(ctx->http.status.message, sizeof(ctx->http.status.message),
+-                         "subject-code: %s, reason-code: %s", ctx->http.status.subjectCode,
+-                         ctx->http.status.reasonCode);
+-            }
++            if (message != NULL) snprintf(ctx->http.status.message, sizeof(ctx->http.status.message), "%s", message);
+         }
+     }
++    return !strcmp(status->valuestring, "Executed-Success") || !strcmp(status->valuestring, "Executed-WithWarning");
++}
+ 
+-    for (int i = 0; okey[i] != NULL; i++) {
+-        cJSON *obj;
+-
+-        obj = cJSON_GetObjectItem(rjroot, okey[i]);
+-        if (!obj) {
+-            goto err;
++static int es9p_trans_json(struct euicc_ctx *ctx, const char *smdp, const char *api, const char *ikey[],
++                           const char *idata[], const char *okey[], const char *oobj, void **optr[]) {
++    int result = -1;
++    cJSON *request = NULL, *response = NULL;
++    char *tx = NULL, *rx = NULL;
++    uint32_t code = 0;
++    void *staged[16] = {0};
++    size_t output_count = 0;
++    if (ctx == NULL || api == NULL || ikey == NULL || idata == NULL) return -1;
++    strcpy(ctx->http.status.reasonCode, "0.0.0");
++    strcpy(ctx->http.status.subjectCode, "0.0.0");
++    strcpy(ctx->http.status.subjectIdentifier, "unknown");
++    strcpy(ctx->http.status.message, "Invalid or incomplete ES9+ response");
++    if (okey != NULL) {
++        if (optr == NULL || oobj == NULL) return -1;
++        while (okey[output_count] != NULL) {
++            if (output_count == 16 || optr[output_count] == NULL) return -1;
++            *optr[output_count++] = NULL;
+         }
+-
+-        if (cJSON_IsString(obj)) {
+-            if (!(*optr[i] = strdup(obj->valuestring))) {
+-                goto err;
+-            }
++    }
++    request = cJSON_CreateObject();
++    if (request == NULL) goto out;
++    for (size_t i = 0; ikey[i] != NULL; i++) {
++        if (!cJSON_AddStringOrNullToObject(request, ikey[i], idata[i])) goto out;
++    }
++    tx = cJSON_PrintUnformatted(request);
++    if (tx == NULL) goto out;
++    if (es9p_trans_ex(ctx, smdp, api, &code, &rx, tx)) {
++        strcpy(ctx->http.status.message, "HTTP transport failed");
++        goto out;
++    }
++    if (code / 100 != 2) {
++        snprintf(ctx->http.status.subjectIdentifier, sizeof(ctx->http.status.subjectIdentifier), "%u", code);
++        strcpy(ctx->http.status.message, "HTTP status code error");
++        goto out;
++    }
++    // ES9+.HandleNotification has no output and uses HTTP 204 No Content. No other
++    // API may turn a success-shaped HTTP status with an empty/malformed body into success.
++    if (!strcmp(api, "/gsma/rsp2/es9plus/handleNotification") && code == 204 && rx[0] == '\0' && okey == NULL) {
++        result = 0;
++        goto out;
++    }
++    if (!valid_json_text(rx) || (response = cJSON_ParseWithOpts(rx, NULL, 1)) == NULL ||
++        !unique_object(response) || !execution_success(ctx, response)) goto out;
++    const cJSON *returned_transaction = cJSON_GetObjectItemCaseSensitive(response, "transactionId");
++    if (returned_transaction != NULL) {
++        if (!cJSON_IsString(returned_transaction) || !es9p_valid_transaction(returned_transaction->valuestring)) goto out;
++        for (size_t i = 0; ikey[i] != NULL; i++) {
++            if (!strcmp(ikey[i], "transactionId") &&
++                (idata[i] == NULL || strcmp(idata[i], returned_transaction->valuestring))) goto out;
++        }
++    }
++    for (size_t i = 0; i < output_count; i++) {
++        const cJSON *item = cJSON_GetObjectItemCaseSensitive(response, okey[i]);
++        if (oobj[i]) {
++            if (!cJSON_IsArray(item) || (staged[i] = cJSON_Duplicate(item, 1)) == NULL) goto out;
+         } else {
+-            if (oobj[i] == 0) {
+-                goto err;
+-            }
+-            if (!(*(optr[i]) = cJSON_Duplicate(obj, 1))) {
+-                goto err;
+-            }
++            if (!cJSON_IsString(item) || item->valuestring == NULL || item->valuestring[0] == '\0' ||
++                (staged[i] = strdup(item->valuestring)) == NULL) goto out;
+         }
+     }
+-
+-    cJSON_Delete(rjroot);
+-    rjroot = NULL;
+-
+-    fret = 0;
+-    goto exit;
+-
+-err:
+-    fret = -1;
+-exit:
+-    free(sbuf);
+-    cJSON_Delete(sjroot);
+-    free(rbuf);
+-    cJSON_Delete(rjroot);
+-    return fret;
++    // Commit all outputs together, never an allocated prefix on a later-field failure.
++    for (size_t i = 0; i < output_count; i++) {
++        *optr[i] = staged[i];
++        staged[i] = NULL;
++    }
++    result = 0;
++out:
++    for (size_t i = 0; i < output_count; i++) {
++        if (oobj[i]) cJSON_Delete(staged[i]);
++        else free(staged[i]);
++    }
++    cJSON_Delete(request);
++    cJSON_Delete(response);
++    cJSON_free(tx);
++    free(rx);
++    return result;
+ }
+ 
+ int es9p_initiate_authentication_r(struct euicc_ctx *ctx, char **transaction_id,
+-                                   struct es10b_authenticate_server_param *resp, const char *server_address,
+-                                   const char *b64_euicc_challenge, const char *b64_euicc_info_1) {
++                                    struct es10b_authenticate_server_param *resp, const char *server_address,
++                                    const char *b64_euicc_challenge, const char *b64_euicc_info_1) {
++    if (transaction_id == NULL || resp == NULL) return -1;
++    *transaction_id = NULL;
++    memset(resp, 0, sizeof(*resp));
+     const char *ikey[] = {"smdpAddress", "euiccChallenge", "euiccInfo1", NULL};
+     const char *idata[] = {server_address, b64_euicc_challenge, b64_euicc_info_1, NULL};
+     const char *okey[] = {"transactionId",       "serverSigned1",     "serverSignature1",
+@@ -269,17 +281,24 @@ int es9p_initiate_authentication_r(struct euicc_ctx *ctx, char **transaction_id,
+         return -1;
+     }
+ 
+-    es9p_base64_trim(resp->b64_serverSigned1);
+-    es9p_base64_trim(resp->b64_serverSignature1);
+-    es9p_base64_trim(resp->b64_euiccCiPKIdToBeUsed);
+-    es9p_base64_trim(resp->b64_serverCertificate);
++    if (!es9p_valid_transaction(*transaction_id) || es9p_base64_trim(resp->b64_serverSigned1) ||
++        es9p_base64_trim(resp->b64_serverSignature1) || es9p_base64_trim(resp->b64_euiccCiPKIdToBeUsed) ||
++        es9p_base64_trim(resp->b64_serverCertificate)) {
++        free(*transaction_id);
++        *transaction_id = NULL;
++        es10b_authenticate_server_param_free(resp);
++        return -1;
++    }
+ 
+     return 0;
+ }
+ 
+ int es9p_get_bound_profile_package_r(struct euicc_ctx *ctx, char **b64_bound_profile_package,
+-                                     const char *server_address, const char *transaction_id,
+-                                     const char *b64_prepare_download_response) {
++                                      const char *server_address, const char *transaction_id,
++                                      const char *b64_prepare_download_response) {
++    if (b64_bound_profile_package == NULL) return -1;
++    *b64_bound_profile_package = NULL;
++    if (!es9p_valid_transaction(transaction_id)) return -1;
+     const char *ikey[] = {"transactionId", "prepareDownloadResponse", NULL};
+     const char *idata[] = {transaction_id, b64_prepare_download_response, NULL};
+     const char *okey[] = {"boundProfilePackage", NULL};
+@@ -291,14 +310,21 @@ int es9p_get_bound_profile_package_r(struct euicc_ctx *ctx, char **b64_bound_pro
+         return -1;
+     }
+ 
+-    es9p_base64_trim(*b64_bound_profile_package);
++    if (es9p_base64_trim(*b64_bound_profile_package)) {
++        free(*b64_bound_profile_package);
++        *b64_bound_profile_package = NULL;
++        return -1;
++    }
+ 
+     return 0;
+ }
+ 
+ int es9p_authenticate_client_r(struct euicc_ctx *ctx, struct es10b_prepare_download_param *resp,
+-                               const char *server_address, const char *transaction_id,
+-                               const char *b64_authenticate_server_response) {
++                                const char *server_address, const char *transaction_id,
++                                const char *b64_authenticate_server_response) {
++    if (resp == NULL) return -1;
++    memset(resp, 0, sizeof(*resp));
++    if (!es9p_valid_transaction(transaction_id)) return -1;
+     const char *ikey[] = {"transactionId", "authenticateServerResponse", NULL};
+     const char *idata[] = {transaction_id, b64_authenticate_server_response, NULL};
+     const char *okey[] = {"profileMetadata", "smdpSigned2", "smdpSignature2", "smdpCertificate", NULL};
+@@ -310,16 +336,18 @@ int es9p_authenticate_client_r(struct euicc_ctx *ctx, struct es10b_prepare_downl
+         return -1;
+     }
+ 
+-    es9p_base64_trim(resp->b64_profileMetadata);
+-    es9p_base64_trim(resp->b64_smdpSigned2);
+-    es9p_base64_trim(resp->b64_smdpSignature2);
+-    es9p_base64_trim(resp->b64_smdpCertificate);
++    if (es9p_base64_trim(resp->b64_profileMetadata) || es9p_base64_trim(resp->b64_smdpSigned2) ||
++        es9p_base64_trim(resp->b64_smdpSignature2) || es9p_base64_trim(resp->b64_smdpCertificate)) {
++        es10b_prepare_download_param_free(resp);
++        return -1;
++    }
+ 
+     return 0;
+ }
+ 
+ int es9p_cancel_session_r(struct euicc_ctx *ctx, const char *server_address, const char *transaction_id,
+-                          const char *b64_cancel_session_response) {
++                           const char *b64_cancel_session_response) {
++    if (!es9p_valid_transaction(transaction_id) || b64_cancel_session_response == NULL) return -1;
+     const char *ikey[] = {"transactionId", "cancelSessionResponse", NULL};
+     const char *idata[] = {transaction_id, b64_cancel_session_response, NULL};
+ 
+@@ -331,7 +359,10 @@ int es9p_cancel_session_r(struct euicc_ctx *ctx, const char *server_address, con
+ }
+ 
+ int es11_authenticate_client_r(struct euicc_ctx *ctx, char ***smdp_list, const char *server_address,
+-                               const char *transaction_id, const char *b64_authenticate_server_response) {
++                                const char *transaction_id, const char *b64_authenticate_server_response) {
++    if (smdp_list == NULL) return -1;
++    *smdp_list = NULL;
++    if (!es9p_valid_transaction(transaction_id)) return -1;
+     int fret = 0;
+     cJSON *j_eventEntries = NULL;
+     int j_eventEntries_size = 0;
+@@ -345,11 +376,10 @@ int es11_authenticate_client_r(struct euicc_ctx *ctx, char ***smdp_list, const c
+         return -1;
+     }
+ 
+-    if (j_eventEntries == NULL || !cJSON_IsArray(j_eventEntries)) {
+-        return -1;
+-    }
++    if (j_eventEntries == NULL || !cJSON_IsArray(j_eventEntries)) { fret = -1; goto err; }
+ 
+     j_eventEntries_size = cJSON_GetArraySize(j_eventEntries);
++    if (j_eventEntries_size < 0 || j_eventEntries_size > 4096) { fret = -1; goto err; }
+ 
+     *smdp_list = malloc(sizeof(char *) * (j_eventEntries_size + 1));
+     if (*smdp_list == NULL) {
+@@ -360,14 +390,15 @@ int es11_authenticate_client_r(struct euicc_ctx *ctx, char ***smdp_list, const c
+ 
+     for (int i = 0; i < j_eventEntries_size; i++) {
+         cJSON *j_event = cJSON_GetArrayItem(j_eventEntries, i);
+-        cJSON *j_eventType = cJSON_GetObjectItem(j_event, "rspServerAddress");
++        cJSON *j_eventType = cJSON_GetObjectItemCaseSensitive(j_event, "rspServerAddress");
+ 
+-        if (j_eventType == NULL || !cJSON_IsString(j_eventType)) {
++        if (!unique_object(j_event) || !cJSON_IsString(j_eventType) || !es9p_valid_address(j_eventType->valuestring)) {
+             fret = -1;
+             goto err;
+         }
+ 
+         (*smdp_list)[i] = strdup(j_eventType->valuestring);
++        if ((*smdp_list)[i] == NULL) { fret = -1; goto err; }
+     }
+ 
+     fret = 0;
+@@ -402,7 +433,7 @@ int es9p_initiate_authentication(struct euicc_ctx *ctx) {
+         return -1;
+     }
+ 
+-    ctx->http._internal.authenticate_server_param = malloc(sizeof(struct es10b_authenticate_server_param));
++    ctx->http._internal.authenticate_server_param = calloc(1, sizeof(struct es10b_authenticate_server_param));
+     if (ctx->http._internal.authenticate_server_param == NULL) {
+         return -1;
+     }
+@@ -411,6 +442,7 @@ int es9p_initiate_authentication(struct euicc_ctx *ctx) {
+         ctx, &ctx->http._internal.transaction_id_http, ctx->http._internal.authenticate_server_param,
+         ctx->http.server_address, ctx->http._internal.b64_euicc_challenge, ctx->http._internal.b64_euicc_info_1);
+     if (fret < 0) {
++        es10b_authenticate_server_param_free(ctx->http._internal.authenticate_server_param);
+         free(ctx->http._internal.authenticate_server_param);
+         ctx->http._internal.authenticate_server_param = NULL;
+         return fret;
+@@ -462,7 +494,7 @@ int es9p_authenticate_client(struct euicc_ctx *ctx) {
+         return -1;
+     }
+ 
+-    ctx->http._internal.prepare_download_param = malloc(sizeof(struct es10b_prepare_download_param));
++    ctx->http._internal.prepare_download_param = calloc(1, sizeof(struct es10b_prepare_download_param));
+     if (ctx->http._internal.prepare_download_param == NULL) {
+         return -1;
+     }
+@@ -471,6 +503,7 @@ int es9p_authenticate_client(struct euicc_ctx *ctx) {
+                                       ctx->http._internal.transaction_id_http,
+                                       ctx->http._internal.b64_authenticate_server_response);
+     if (fret < 0) {
++        es10b_prepare_download_param_free(ctx->http._internal.prepare_download_param);
+         free(ctx->http._internal.prepare_download_param);
+         ctx->http._internal.prepare_download_param = NULL;
+         return fret;
+diff --git a/euicc/euicc.c b/euicc/euicc.c
+index faf4ad0..745937c 100644
+--- a/euicc/euicc.c
++++ b/euicc/euicc.c
+@@ -19,6 +19,8 @@ static int es10x_transmit_iter(struct euicc_ctx *ctx, struct apdu_request *req,
+                                int (*callback)(struct apdu_response *response, void *userdata), void *userdata) {
+     struct apdu_request *request = NULL;
+     struct apdu_response response;
++    int stop = 0;
++    unsigned continuations = 0;
+ 
+     if (es10x_transmit(ctx, &response, req, req_len) < 0) {
+         return -1;
+@@ -26,15 +28,19 @@ static int es10x_transmit_iter(struct euicc_ctx *ctx, struct apdu_request *req,
+ 
+     do {
+         if (response.length > 0) {
+-            if (callback(&response, userdata) < 0) {
++            int result = callback(&response, userdata);
++            if (result < 0) {
++                euicc_apdu_response_free(&response);
+                 return -1;
+             }
++            if (result > 0) stop = 1;
+         }
+ 
+         euicc_apdu_response_free(&response);
+ 
+         if (response.sw1 == SW1_LAST) {
+             int ret;
++            if (++continuations > 4096) return -1;
+ 
+             if ((ret = euicc_apdu_le(ctx, &request, APDU_CONTINUE_READ_HEADER, response.sw2)) < 0) {
+                 return -1;
+@@ -45,8 +51,8 @@ static int es10x_transmit_iter(struct euicc_ctx *ctx, struct apdu_request *req,
+             }
+ 
+             continue;
+-        } else if ((response.sw1 & 0xF0) == SW1_OK) {
+-            return 0;
++        } else if ((response.sw1 == SW1_OK && response.sw2 == 0) || response.sw1 == 0x91) {
++            return stop;
+         }
+ 
+         return -1;
+@@ -82,6 +88,7 @@ int es10x_command_iter(struct euicc_ctx *ctx, const uint8_t *der_req, unsigned r
+     struct apdu_request *req;
+     const uint8_t *req_ptr;
+ 
++    if (ctx == NULL || der_req == NULL || req_len == 0 || callback == NULL || ctx->es10x_mss == 0) return -1;
+     reqseq = 0;
+     req_ptr = der_req;
+     while (req_len) {
+@@ -101,6 +108,7 @@ int es10x_command_iter(struct euicc_ctx *ctx, const uint8_t *der_req, unsigned r
+         ret = es10x_transmit_iter(ctx, req, ret, callback, userdata);
+         if (ret < 0)
+             return -1;
++        if (ret > 0) return req_len == 0 ? ES10X_RESPONSE_COMPLETE : ES10X_RESPONSE_EARLY;
+ 
+         req_ptr += rlen;
+         reqseq++;
+@@ -118,6 +126,7 @@ static int iter_es10x_command(struct apdu_response *response, void *userdata) {
+     struct userdata_es10x_command *ud = (struct userdata_es10x_command *)userdata;
+     uint8_t *new_response_data;
+ 
++    if (response->length > 32 * 1024 * 1024U - ud->resp_len) return -1;
+     new_response_data = realloc(ud->resp, ud->resp_len + response->length);
+     if (!new_response_data) {
+         return -1;
+@@ -125,7 +134,7 @@ static int iter_es10x_command(struct apdu_response *response, void *userdata) {
+     ud->resp = new_response_data;
+     memcpy(ud->resp + ud->resp_len, response->data, response->length);
+     ud->resp_len += response->length;
+-    return 0;
++    return 1; // Response data is terminal; drain GET RESPONSE, but do not submit more request chunks.
+ }
+ 
+ int es10x_command(struct euicc_ctx *ctx, uint8_t **resp, unsigned *resp_len, const uint8_t *der_req, unsigned req_len) {
+@@ -137,7 +146,7 @@ int es10x_command(struct euicc_ctx *ctx, uint8_t **resp, unsigned *resp_len, con
+     memset(&ud, 0, sizeof(ud));
+ 
+     ret = es10x_command_iter(ctx, der_req, req_len, iter_es10x_command, &ud);
+-    if (ret < 0) {
++    if (ret < 0 || ret == ES10X_RESPONSE_EARLY) {
+         free(ud.resp);
+         return -1;
+     }
+diff --git a/euicc/euicc.private.h b/euicc/euicc.private.h
+index 9a7bdbd..1403dac 100644
+--- a/euicc/euicc.private.h
++++ b/euicc/euicc.private.h
+@@ -3,6 +3,10 @@
+ #include "euicc.h"
+ #include "interface.private.h"
+ 
++// Positive iterator outcomes stop sending. COMPLETE means every request byte was sent;
++// EARLY is a terminal response before the last APDU, never proof of complete installation.
++enum es10x_response_completion { ES10X_RESPONSE_COMPLETE = 1, ES10X_RESPONSE_EARLY = 2 };
++
+ int es10x_command_iter(struct euicc_ctx *ctx, const uint8_t *der_req, unsigned req_len,
+                        int (*callback)(struct apdu_response *response, void *userdata), void *userdata);
+ int es10x_command(struct euicc_ctx *ctx, uint8_t **resp, unsigned *resp_len, const uint8_t *der_req, unsigned req_len);
+diff --git a/euicc/hexutil.c b/euicc/hexutil.c
+index 41f9194..78ba54b 100644
+--- a/euicc/hexutil.c
++++ b/euicc/hexutil.c
+@@ -105,11 +105,10 @@ int euicc_hexutil_bin2gsmbcd(char *restrict output, const uint32_t output_len, c
+     if (n < 0) {
+         return -1;
+     }
+-    n -= 1; // ignore NUL terminator
+     gsmbcd_swap_chars(output, n);
+     // trim trailing 'f'
+-    while (n > 0 && output[n] == 'f') {
+-        output[n--] = '\0';
++    while (n > 0 && output[n - 1] == 'f') {
++        output[--n] = '\0';
+     }
+     return n;
+ }
+diff --git a/euicc/interface.c b/euicc/interface.c
+index 2ec95c9..a8d4a8f 100644
+--- a/euicc/interface.c
++++ b/euicc/interface.c
+@@ -44,11 +44,15 @@ int euicc_apdu_transmit(struct euicc_ctx *ctx, struct apdu_response *response, c
+ 
+     euicc_apdu_request_print(ctx->apdu.log_fp, request, request_len);
+ 
+-    if (in->transmit(ctx, &response->data, &response->length, (uint8_t *)request, request_len) < 0)
++    if (in->transmit(ctx, &response->data, &response->length, (uint8_t *)request, request_len) < 0) {
++        euicc_apdu_response_free(response);
+         return -1;
++    }
+ 
+-    if (response->length < 2)
++    if (response->data == NULL || response->length < 2) {
++        euicc_apdu_response_free(response);
+         return -1;
++    }
+ 
+     response->sw1 = response->data[response->length - 2];
+     response->sw2 = response->data[response->length - 1];

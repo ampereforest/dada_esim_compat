@@ -8,6 +8,7 @@ LPAC_BASE=50cdf15ab40942b00f8819a1c2ca19997f1a6d34
 CJSON_BASE=6d9f2443ab071f86e5d9b43025a40929ec41c46c
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 PATCH=$REPO/patches/openeuicc-dada.patch
+LPAC_PATCH=$REPO/patches/lpac-dada.patch
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 if [[ ${1:-} == --help ]]; then
     cat <<'HELP'
@@ -30,7 +31,7 @@ HELP
 fi
 [[ $# == 0 ]] || fail 'Unexpected arguments; use --help.'
 for tool in git python3 sha256sum; do command -v "$tool" >/dev/null || fail "Missing $tool"; done
-[[ -f $PATCH ]] || fail 'Missing unified patch.'
+[[ -f $PATCH && -f $LPAC_PATCH ]] || fail 'Missing unified patch.'
 export JAVA_HOME=${JAVA_HOME:?Set JAVA_HOME to JDK21}
 export ANDROID_HOME=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
 [[ -n $ANDROID_HOME ]] || fail 'Set ANDROID_HOME to the SDK.'
@@ -79,7 +80,10 @@ mkdir -p -- "$BUILD_DIR/preserved-patch-removals/$(dirname -- "$REMOVED")"
 git -C "$SRC" show "HEAD:$REMOVED" > "$BUILD_DIR/preserved-patch-removals/$REMOVED"
 git -C "$SRC" apply --whitespace=nowarn "$PATCH"
 git -C "$SRC" apply --reverse --check "$PATCH"
-sha256sum "$PATCH" > "$OUT/patch.sha256"
+git -C "$LPAC" apply --check "$LPAC_PATCH"
+git -C "$LPAC" apply --whitespace=nowarn "$LPAC_PATCH"
+git -C "$LPAC" apply --reverse --check "$LPAC_PATCH"
+sha256sum "$PATCH" "$LPAC_PATCH" > "$OUT/patch.sha256"
 printf 'upstream=%s\nlpac=%s\ncjson=%s\n' "$BASE" "$LPAC_BASE" "$CJSON_BASE" > "$OUT/source-pins.txt"
 
 GRADLE=${GRADLE_BIN:-$SRC/gradlew}

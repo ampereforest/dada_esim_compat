@@ -53,3 +53,9 @@
 (allow n3_route n3_route (fifo_file (create read write getattr)))
 (allow mtb mtb (qipcrtr_socket (getattr read write setopt)))
 (allow system_server mtb_exec (file (read open getattr)))
+(allow n3_route logd_socket (sock_file (write getattr)))
+(allow n3_route logd (unix_stream_socket (connectto)))
+(allow n3_route logd_prop (file (read open getattr map)))
+; Stay denied: mtb starts with a scrubbed environment and must not copy the EID into a readable property.
+(dontaudit n3_route mtb (process (noatsecure)))
+(dontaudit mtb vendor_default_prop (property_service (set)))

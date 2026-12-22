@@ -341,6 +341,18 @@ fun EsimManageScreen(
                                                 color = colors.onSurfaceVariantSummary,
                                                 modifier = Modifier.padding(top = 2.dp),
                                             )
+                                            Text(
+                                                text = profile.phoneNumber,
+                                                style = CouiTheme.typography.summary,
+                                                color = colors.onSurfaceVariantSummary,
+                                                modifier = Modifier.padding(top = 2.dp),
+                                            )
+                                            Text(
+                                                text = profile.networkTypes,
+                                                style = CouiTheme.typography.summary,
+                                                color = colors.onSurfaceVariantSummary,
+                                                modifier = Modifier.padding(top = 2.dp),
+                                            )
                                         }
                                     }
                                 }

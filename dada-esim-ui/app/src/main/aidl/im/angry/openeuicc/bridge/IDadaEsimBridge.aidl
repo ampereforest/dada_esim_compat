@@ -11,4 +11,7 @@ interface IDadaEsimBridge {
     Bundle renameProfile(String iccid, String newNickname);
     Bundle downloadProfile(String smdpActivationCode, String confirmationCode);
     Bundle setProfileEnabledOnSlot(String iccid, boolean enabled, int targetLogicalSlot);
+    // Appended so existing transaction codes keep their meaning.
+    Bundle deleteProfile(String iccid);
+    Bundle getProvisioningIntent();
 }

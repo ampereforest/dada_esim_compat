@@ -46,6 +46,8 @@ data class EsimProfile(
     val activeSlot: Int = if (enabled) 1 else -1,
     val isdpAid: String,
     val eid: String,
+    val phoneNumber: String = "Unknown",
+    val networkTypes: String = "Unknown",
 )
 
 data class BridgeOpResult(
@@ -66,6 +68,10 @@ class DadaEsimBridgeClient(private val appContext: Context) {
     }
 
     private val connectMutex = Mutex()
+    private val metadataCache = appContext.getSharedPreferences(
+        "dada_esim_profile_metadata",
+        Context.MODE_PRIVATE,
+    )
     @Volatile
     private var service: IDadaEsimBridge? = null
     private var activeConnection: ServiceConnection? = null
@@ -166,8 +172,19 @@ class DadaEsimBridgeClient(private val appContext: Context) {
         list.map { b ->
             val enabled = b.getBoolean("enabled", false)
             val defaultSlot = if (enabled) 1 else -1
+            val iccid = b.getString("iccid", "")
+            val freshPhone = b.getString("phone_number", "").orEmpty()
+            val freshNetworks = b.getString("network_types", "").orEmpty()
+            val savedPhone = metadataCache.getString("${iccid}_phone", "").orEmpty()
+            val savedNetworks = metadataCache.getString("${iccid}_networks", "").orEmpty()
+            if (freshPhone.isNotBlank() || freshNetworks.isNotBlank()) {
+                metadataCache.edit()
+                    .putString("${iccid}_phone", freshPhone.ifBlank { savedPhone })
+                    .putString("${iccid}_networks", freshNetworks.ifBlank { savedNetworks })
+                    .apply()
+            }
             EsimProfile(
-                iccid = b.getString("iccid", ""),
+                iccid = iccid,
                 name = b.getString("name", ""),
                 nickname = b.getString("nickname", ""),
                 providerName = b.getString("provider_name", ""),
@@ -176,6 +193,8 @@ class DadaEsimBridgeClient(private val appContext: Context) {
                 activeSlot = b.getInt("active_slot", defaultSlot),
                 isdpAid = b.getString("isdp_aid", ""),
                 eid = b.getString("eid", ""),
+                phoneNumber = freshPhone.ifBlank { savedPhone }.ifBlank { "Unknown" },
+                networkTypes = freshNetworks.ifBlank { savedNetworks }.ifBlank { "Unknown" },
             )
         }
     }

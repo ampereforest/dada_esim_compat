@@ -15,7 +15,7 @@ RULES = [
     re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b'),
     re.compile(r'LPA:1\$[^\s<>]+\$[^\s<>]+'),
     re.compile(r'(?<![A-Za-z0-9])(?:89\d{16,30}|\d{15}|\+\d{10,15})(?![A-Za-z0-9])'),
-    re.compile('/run/' + r'media/|/root/' + r'phase3|/ho' + r'me/[^\s<>]+'),
+    re.compile('/run/' + r'media/|/ro' + r'ot/phase3|/ho' + r'me/[^\s<>]+'),
 ]
 
 def files(root, indexed):

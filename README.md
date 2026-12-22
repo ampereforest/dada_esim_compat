@@ -1,4 +1,28 @@
-# Xiaomi 15 (`dada`) — Persistent eSIM & pSIM2 Compatibility for ColorOS 17
+# Xiaomi 15 (`dada`) — MagicOS 11 eSIM Compatibility
+
+The `magicos_esim` branch targets the Xiaomi 15 MagicOS 11 DSU port (`HNPTP`, Android 17). It retains the authenticated native hardware route endpoint, event-driven system-server owner and signature-protected OpenEUICC bridge. The backend supports these complete slot maps:
+
+| Route | Mapping (port:physical:logical) |
+| --- | --- |
+| Two physical SIM slots | `[0:0:0, 0:1:1]` |
+| eSIM on SIM 2 | `[0:0:0, 1:1:1]` |
+| Dual eSIM | `[0:1:0, 1:1:1]` |
+
+The hardware mux accepts only its two known route selectors. Dual eSIM uses the Android slot-mapping API to expose both eUICC ports. The owner requires verified detachment before routing the eUICC back to physical SIM 2. Profile enables fill SIM 2 first, then SIM 1; a third profile requires explicit selection of the replacement slot. The master toggle persists the active assignment before dismounting the eUICC and verifies the restored assignment on re-enable. Individually disabled profiles are excluded from the global restore plan.
+
+The pinned LPAC patch is applied to the LPAC submodule separately from the OpenEUICC patch. The MagicOS owner uses the existing primary-user provider signature, build identity and event-driven package/user lifecycle. Build with the local deployment signing identity or render a new signer explicitly before integrating the artifacts.
+
+**Verification status** (MagicOS 11.0.0.125 DSU, SELinux enforcing):
+
+- Single-slot sequence: 11 of 11 steps passed in two loops. The first loop was resumed after test-harness fixes; the second ran uninterrupted.
+- Dual-slot sequence: 13 of 13 steps passed in one uninterrupted run, including slot replacement through the picker and the return of physical SIM 1.
+- No step in either sequence recorded an app crash, native crash or unexpected eSIM-domain denial. Between two steps of the first single-slot loop, OpenEUICC crashed once while opening the dual-eSIM screen: an in-place APK replacement had left a stale package-manager cache entry without the new activity. Give the package folder a newer modification time whenever the APK is replaced in an image.
+- The vendor `mtb` tool is deliberately not allowed to copy the EID into a readable property.
+- Native SIM-management integration is still pending.
+
+**Known platform behaviour:** MagicOS locks the phone when a SIM disappears. Operations refuse to start while the phone is locked; if it locks between two steps, the operation waits up to 60 seconds for the user to unlock it.
+
+## Upstream integration history (ColorOS 17)
 
 Persistent dual-mode **SIM 2 (eSIM ↔ Physical SIM 2)** hardware routing, **OpenEUICC** LPA integration, automatic `N3Owner` endpoint death recovery, and a native **ColorOS 17 COUI `Manage eSIM`** UI for **Xiaomi 15 (`dada`, SM8750)** ported ROMs (ColorOS 17 V6 CN / Android 17, API 37).
 

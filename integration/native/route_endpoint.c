@@ -36,7 +36,7 @@
 #define PEER_UID 0
 #define PEER_DOMAIN "u:r:ksu:s0"
 #endif
-#define FINGERPRINT "OnePlus/PLZ110/OP64DDL1:17/CP2A.260605.016/B.2a5e7c5-41b0cd-45d7d3:user/release-keys"
+#define FINGERPRINT "HONOR//HNPTP:17/CP2A.260605.016/11.0.0.125C00E125preload format error.:user/release-keys"
 #ifdef N3_HOST_TEST
 #define DEADLINE_MS 150
 #else
@@ -64,7 +64,7 @@ static int exact_build(void) {
     return 1; /* Host fixture only; neither Android endpoint contains this branch. */
 #else
     char property[PROP_VALUE_MAX];
-    if (__system_property_get("ro.product.device", property) <= 0 || strcmp(property, "dada")) return 0;
+    if (__system_property_get("ro.product.device", property) <= 0 || strcmp(property, "HNPTP")) return 0;
     if (__system_property_get("ro.build.fingerprint", property) <= 0 || strcmp(property, FINGERPRINT)) return 0;
     struct stat binary;
     return !lstat("/vendor/bin/mtb", &binary) && S_ISREG(binary.st_mode) && binary.st_uid == 0

@@ -1,0 +1,43 @@
+--- a/com/qualcomm/qti/cne/datacall/DataCallAgent$Tracker.smali
++++ b/com/qualcomm/qti/cne/datacall/DataCallAgent$Tracker.smali
+@@ -448,17 +448,38 @@
+ .end method
+ 
+ .method public destroyNetworkRequest()V
+-    .registers 3
++    .registers 4
+ 
+     .line 410
+     iget-object v0, p0, Lcom/qualcomm/qti/cne/datacall/DataCallAgent$Tracker;->mConnectivityManager:Landroid/net/ConnectivityManager;
+ 
+     iget-object v1, p0, Lcom/qualcomm/qti/cne/datacall/DataCallAgent$Tracker;->mNetworkCallback:Landroid/net/ConnectivityManager$NetworkCallback;
+ 
++    :try_start_p66
+     invoke-virtual {v0, v1}, Landroid/net/ConnectivityManager;->unregisterNetworkCallback(Landroid/net/ConnectivityManager$NetworkCallback;)V
+-
++    :try_end_p66
++    .catch Ljava/lang/IllegalArgumentException; {:try_start_p66 .. :try_end_p66} :catch_p66
++
++    :return_p66
+     .line 411
+     return-void
++
++    :catch_p66
++    move-exception v0
++
++    invoke-virtual {v0}, Ljava/lang/IllegalArgumentException;->getMessage()Ljava/lang/String;
++
++    move-result-object v1
++
++    const-string v2, "NetworkCallback was not registered"
++
++    invoke-virtual {v2, v1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
++
++    move-result v1
++
++    if-nez v1, :return_p66
++
++    throw v0
+ .end method
+ 
+ .method public getRatInfo()Lcom/qualcomm/qti/cne/relay/RatInfo;
