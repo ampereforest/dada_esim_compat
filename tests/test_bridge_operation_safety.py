@@ -25,6 +25,13 @@ class BridgeOperationSafetyTest(unittest.TestCase):
         code = body('suspend fun performRouteSwitch', 'RouteChoiceSafety.allowed')
         self.assertLess(code.index('withTimeoutOrNull(UNLOCK_WAIT_MILLIS)'), code.index('lockedRefusal()'))
 
+    def test_every_sim_change_holds_the_lock_screen_guard(self):
+        helper = body('fun <T> changingSims', 'private inline fun')
+        self.assertIn('SimSwitchLockGuard.hold(', helper)
+        for operation, end in (('override fun setProfileEnabledOnSlot', 'override fun renameProfile'),
+                               ('override fun switchSlot2Route', '\n        }')):
+            self.assertIn('changingSims', body(operation, end))
+
 
 if __name__ == '__main__':
     unittest.main()

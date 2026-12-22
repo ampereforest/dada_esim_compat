@@ -894,7 +894,7 @@ index eb77b91..78f6cf2 100644
      val euiccChannelManager: EuiccChannelManager
      val euiccChannelManagerFactory: EuiccChannelManagerFactory
 diff --git a/app-common/src/main/java/im/angry/openeuicc/service/EuiccChannelManagerService.kt b/app-common/src/main/java/im/angry/openeuicc/service/EuiccChannelManagerService.kt
-index 8981e84..f807298 100644
+index 8981e84..75e6687 100644
 --- a/app-common/src/main/java/im/angry/openeuicc/service/EuiccChannelManagerService.kt
 +++ b/app-common/src/main/java/im/angry/openeuicc/service/EuiccChannelManagerService.kt
 @@ -13,25 +13,23 @@ import androidx.lifecycle.LifecycleService
@@ -1284,12 +1284,7 @@ index 8981e84..f807298 100644
 +        }
 +        return true
 +    }
- 
--        return ForegroundTaskHandle(
--            taskID,
--            stateFlow.asSharedFlow().applyCompletionTransform(),
--            backChannel
--        )
++
 +    private fun updateTaskProgress(state: ForegroundTaskState.InProgress) {
 +        activeTaskRecord?.let { record ->
 +            if (!record.completed.get()) {
@@ -1298,7 +1293,12 @@ index 8981e84..f807298 100644
 +            }
 +        }
 +    }
-+
+ 
+-        return ForegroundTaskHandle(
+-            taskID,
+-            stateFlow.asSharedFlow().applyCompletionTransform(),
+-            backChannel
+-        )
 +    private suspend fun <T> withProfileOperation(
 +        slotId: Int, portId: Int, seId: EuiccChannel.SecureElementId,
 +        operation: ProfileOperation, expected: EuiccOperationContext?,
@@ -1480,7 +1480,7 @@ index 8981e84..f807298 100644
              }
          }
  
-@@ -510,38 +568,32 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+@@ -510,38 +568,33 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
          seId: EuiccChannel.SecureElementId,
          iccid: String,
          enable: Boolean, // Enable or disable the profile indicated in iccid
@@ -1495,6 +1495,7 @@ index 8981e84..f807298 100644
 +            R.drawable.ic_task_switch, expectedContext
          ) { _ ->
 -            euiccChannelManager.beginTrackedOperation(slotId, portId, seId) {
++            SimSwitchLockGuard.hold(this) {
 +            withProfileOperation(slotId, portId, seId, ProfileOperation.Switch, expectedContext) { context ->
 +            check(context.profileIccid == null || context.profileIccid == iccid)
 +            euiccChannelManager.beginTrackedOperation(context) {
@@ -1531,7 +1532,7 @@ index 8981e84..f807298 100644
                  if (!refreshed && slotId != EuiccChannelManager.USB_CHANNEL_ID) {
                      // We may have switched the profile, but we could not refresh. Tell the caller about this
                      // but only if we are talking to a modem and not a USB reader
-@@ -554,33 +606,89 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
+@@ -554,33 +607,90 @@ open class EuiccChannelManagerService : LifecycleService(), OpenEuiccContextMark
                      delay(reconnectTimeoutMillis / 10)
  
                      // This throws TimeoutCancellationException if timed out
@@ -1562,6 +1563,7 @@ index 8981e84..f807298 100644
 +                    euiccChannelManager.onProfileSwitchVerified(context)
 +                }
 +                runCatching { preferenceRepository.notificationSwitchFlow.first() }.getOrDefault(false)
++            }
 +            }
              }
          }
@@ -4232,6 +4234,90 @@ index 6c530c9..2a67df4 100644
      }
 -    Log.d(TAG, "Operation complete")
  }
+diff --git a/app-common/src/main/java/im/angry/openeuicc/util/SimSwitchLockGuard.kt b/app-common/src/main/java/im/angry/openeuicc/util/SimSwitchLockGuard.kt
+new file mode 100644
+index 0000000..97b982f
+--- /dev/null
++++ b/app-common/src/main/java/im/angry/openeuicc/util/SimSwitchLockGuard.kt
+@@ -0,0 +1,78 @@
++package im.angry.openeuicc.util
++
++import android.content.Context
++import android.database.ContentObserver
++import android.os.Handler
++import android.os.Looper
++import android.provider.Settings
++import android.util.Log
++
++/**
++ * Tells the MagicOS lock screen that a SIM is disappearing because of an eSIM change.
++ *
++ * MagicOS locks the phone when a SIM is removed. Its lock screen skips that once while the system
++ * setting below is 1, then resets it to 0. One eSIM change can drop SIMs several times, so the flag is
++ * raised again (only when it changes, never polled) until the change has settled. Removing a real
++ * SIM at any other time still locks the phone. Other ROMs ignore the setting.
++ */
++object SimSwitchLockGuard {
++    private const val TAG = "SimSwitchLockGuard"
++    private const val KEY = "esim_switch_enabled_subid"
++    // SIM state broadcasts can still arrive after the operation itself was verified.
++    private const val SETTLE_MILLIS = 8_000L
++
++    private val handler = Handler(Looper.getMainLooper())
++    private var holders = 0
++    private var observer: ContentObserver? = null
++
++    suspend fun <T> hold(context: Context, block: suspend () -> T): T {
++        val app = context.applicationContext
++        acquire(app)
++        return try {
++            block()
++        } finally {
++            handler.postDelayed({ release(app) }, SETTLE_MILLIS)
++        }
++    }
++
++    /** Clears a flag left behind by a process that died during a change. */
++    @Synchronized
++    fun clearStale(context: Context) {
++        if (holders == 0 && read(context) != 0) write(context, 0)
++    }
++
++    @Synchronized
++    private fun acquire(context: Context) {
++        holders++
++        if (observer == null) {
++            observer = object : ContentObserver(handler) {
++                override fun onChange(selfChange: Boolean) = raiseAgain(context)
++            }.also {
++                runCatching {
++                    context.contentResolver.registerContentObserver(Settings.System.getUriFor(KEY), false, it)
++                }.onFailure { error -> Log.w(TAG, "Cannot watch: ${error.javaClass.simpleName}") }
++            }
++        }
++        write(context, 1)
++    }
++
++    @Synchronized
++    private fun raiseAgain(context: Context) {
++        if (holders > 0 && read(context) == 0) write(context, 1)
++    }
++
++    @Synchronized
++    private fun release(context: Context) {
++        if (--holders > 0) return
++        observer?.let(context.contentResolver::unregisterContentObserver)
++        observer = null
++        write(context, 0)
++    }
++
++    private fun read(context: Context) = Settings.System.getInt(context.contentResolver, KEY, 0)
++
++    private fun write(context: Context, value: Int) {
++        runCatching { Settings.System.putInt(context.contentResolver, KEY, value) }
++            .onFailure { Log.w(TAG, "Cannot write: ${it.javaClass.simpleName}") }
++    }
++}
 diff --git a/app-common/src/main/java/im/angry/openeuicc/util/StringUtils.kt b/app-common/src/main/java/im/angry/openeuicc/util/StringUtils.kt
 index f1ca559..773b8da 100644
 --- a/app-common/src/main/java/im/angry/openeuicc/util/StringUtils.kt
@@ -5465,10 +5551,10 @@ index 9effca8..687064f 100644
      compilerOptions {
          jvmTarget = JvmTarget.JVM_11
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index 6fde43b..0829a54 100644
+index 6fde43b..77e1a84 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
-@@ -9,14 +9,20 @@
+@@ -9,14 +9,21 @@
          android:required="true"
          tools:ignore="UnnecessaryRequiredFeature" />
  
@@ -5480,6 +5566,7 @@ index 6fde43b..0829a54 100644
      <uses-permission android:name="android.permission.READ_PRIVILEGED_PHONE_STATE" />
      <uses-permission android:name="android.permission.WRITE_EMBEDDED_SUBSCRIPTIONS" />
 -    <uses-permission android:name="android.permission.SECURE_ELEMENT_PRIVILEGED_OPERATION" />
++    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
  
      <application
          android:name=".PrivilegedOpenEuiccApplication"
@@ -5491,7 +5578,7 @@ index 6fde43b..0829a54 100644
          android:icon="@mipmap/ic_launcher"
          android:label="@string/app_name"
          android:localeConfig="@xml/locale_config"
-@@ -26,29 +32,46 @@
+@@ -26,29 +33,46 @@
          tools:targetApi="tiramisu">
          <activity
              android:name=".ui.PrivilegedMainActivity"
@@ -5546,7 +5633,7 @@ index 6fde43b..0829a54 100644
                  <action android:name="android.service.euicc.action.PROVISION_EMBEDDED_SUBSCRIPTION" />
  
                  <category android:name="android.intent.category.DEFAULT" />
-@@ -56,6 +79,38 @@
+@@ -56,6 +80,38 @@
              </intent-filter>
          </activity>
  
@@ -5585,7 +5672,7 @@ index 6fde43b..0829a54 100644
          <!--
              LUI resolution activity, started by com.android.phone's
              EuiccResolutionUiDispatcherActivity. Like all LUI components, it must require
-@@ -67,7 +122,7 @@
+@@ -67,7 +123,7 @@
              android:exported="true"
              android:permission="android.permission.BIND_EUICC_SERVICE"
              android:theme="@style/Theme.App.DeepLinkTransparent">
@@ -6384,10 +6471,10 @@ index 0000000..db6650c
 +}
 diff --git a/app/src/main/java/im/angry/openeuicc/service/DadaEsimBridgeService.kt b/app/src/main/java/im/angry/openeuicc/service/DadaEsimBridgeService.kt
 new file mode 100644
-index 0000000..adb11e0
+index 0000000..fe77b1f
 --- /dev/null
 +++ b/app/src/main/java/im/angry/openeuicc/service/DadaEsimBridgeService.kt
-@@ -0,0 +1,990 @@
+@@ -0,0 +1,999 @@
 +package im.angry.openeuicc.service
 +
 +import android.annotation.SuppressLint
@@ -6555,6 +6642,11 @@ index 0000000..adb11e0
 +
 +    private val opMutex = Mutex()
 +
++    override fun onCreate() {
++        super.onCreate()
++        SimSwitchLockGuard.clearStale(this)
++    }
++
 +    override fun onBind(intent: Intent?): IBinder = binder
 +
 +    override fun onDestroy() {
@@ -6573,6 +6665,10 @@ index 0000000..adb11e0
 +            throw SecurityException("Caller signature mismatch ($sig)")
 +        }
 +    }
++
++    /** One SIM-changing request at a time, without MagicOS treating it as a stolen SIM. */
++    private suspend fun <T> changingSims(block: suspend () -> T): T =
++        opMutex.withLock { SimSwitchLockGuard.hold(this) { block() } }
 +
 +    private inline fun <T> asBridge(crossinline block: suspend () -> T): T {
 +        verifyCaller()
@@ -6987,11 +7083,11 @@ index 0000000..adb11e0
 +        }
 +
 +        override fun switchSlot2Route(toEsim: Boolean): Bundle = asBridge {
-+            opMutex.withLock {
++            changingSims {
 +                try {
-+                    lockedRefusal()?.let { return@withLock it }
++                    lockedRefusal()?.let { return@changingSims it }
 +                    if (!RouteChoiceSafety.allowed(safetyProbe())) {
-+                        return@withLock Bundle().apply {
++                        return@changingSims Bundle().apply {
 +                            putBoolean("ok", false)
 +                            putString("status", "PREFLIGHT_UNSAFE")
 +                            putString("error", "Cannot switch route while in a call, airplane mode, or unsafe SIM state")
@@ -6999,8 +7095,8 @@ index 0000000..adb11e0
 +                    }
 +                    val curMap = readOwnerStatusOrNull()?.getString("framework_complete_map").orEmpty()
 +                    check(curMap in setOf(MAP_PSIM2, MAP_ESIM, MAP_DUAL_ESIM)) { "Complete route unavailable" }
-+                    if (toEsim) return@withLock restoreRememberedProfiles(curMap)
-+                    if (curMap == MAP_PSIM2) return@withLock committedRoute(curMap)
++                    if (toEsim) return@changingSims restoreRememberedProfiles(curMap)
++                    if (curMap == MAP_PSIM2) return@changingSims committedRoute(curMap)
 +
 +                    val prefs = bridgePrefs()
 +                    if (!prefs.getBoolean(KEY_RESTORE_PENDING, false)) {
@@ -7093,27 +7189,27 @@ index 0000000..adb11e0
 +            enabled: Boolean,
 +            targetLogicalSlot: Int,
 +        ): Bundle = asBridge {
-+            opMutex.withLock {
++            changingSims {
 +                if (!iccid.matches(Regex("[0-9]{10,22}"))) {
-+                    return@withLock Bundle().apply {
++                    return@changingSims Bundle().apply {
 +                        putBoolean("ok", false)
 +                        putString("error", "Invalid ICCID")
 +                    }
 +                }
 +                if (targetLogicalSlot !in -1..1) {
-+                    return@withLock Bundle().apply {
++                    return@changingSims Bundle().apply {
 +                        putBoolean("ok", false)
 +                        putString("error", "Invalid target slot: $targetLogicalSlot")
 +                    }
 +                }
-+                lockedRefusal()?.let { return@withLock it }
++                lockedRefusal()?.let { return@changingSims it }
 +                try {
 +                    check(!bridgePrefs().getBoolean(KEY_RESTORE_PENDING, false)) { "Complete global eSIM restore first" }
 +                    val curMap = readOwnerStatusOrNull()?.getString("framework_complete_map").orEmpty()
 +                    val isDualNow = curMap == MAP_DUAL_ESIM
 +                    val isEsimNow = isDualNow || curMap == MAP_ESIM
 +                    if (!isEsimNow) {
-+                        return@withLock Bundle().apply {
++                        return@changingSims Bundle().apply {
 +                            putBoolean("ok", false)
 +                            putString("error", "eUICC channel unavailable; switch Slot 2 to eSIM first")
 +                        }
@@ -7121,13 +7217,13 @@ index 0000000..adb11e0
 +                    val (p0Active, p1Active) = readActivePortIccids()
 +
 +                    if (!enabled) {
-+                        return@withLock when (iccid) {
++                        return@changingSims when (iccid) {
 +                            p0Active -> {
 +                                val d0 = runProfileSwitchOnPort(1, 0, iccid, enable = false)
-+                                if (!d0.getBoolean("ok")) return@withLock d0
++                                if (!d0.getBoolean("ok")) return@changingSims d0
 +                                // Port 0 is now empty; revert [0:1:0, 1:1:1] -> [0:0:0, 1:1:1] so physical SIM 1 returns.
 +                                val rev = performRouteSwitch(Protocol.ESIM)
-+                                if (!rev.getBoolean("ok")) return@withLock rev
++                                if (!rev.getBoolean("ok")) return@changingSims rev
 +                                Bundle().apply {
 +                                    putBoolean("ok", true)
 +                                    putInt("active_slot", -1)
@@ -7135,10 +7231,10 @@ index 0000000..adb11e0
 +                            }
 +                            p1Active -> {
 +                                val d1 = runProfileSwitchOnPort(1, 1, iccid, enable = false)
-+                                if (!d1.getBoolean("ok")) return@withLock d1
++                                if (!d1.getBoolean("ok")) return@changingSims d1
 +                                if (isDualNow && p0Active == null) {
 +                                    val rev = performRouteSwitch(Protocol.ESIM)
-+                                    if (!rev.getBoolean("ok")) return@withLock rev
++                                    if (!rev.getBoolean("ok")) return@changingSims rev
 +                                }
 +                                Bundle().apply {
 +                                    putBoolean("ok", true)
@@ -7155,7 +7251,7 @@ index 0000000..adb11e0
 +                    // Enabling a profile
 +                    if (iccid == p0Active || iccid == p1Active) {
 +                        val existingSlot = if (iccid == p0Active) 0 else 1
-+                        return@withLock Bundle().apply {
++                        return@changingSims Bundle().apply {
 +                            putBoolean("ok", true)
 +                            putInt("active_slot", existingSlot)
 +                        }
@@ -7169,7 +7265,7 @@ index 0000000..adb11e0
 +                        p1Active == null -> 1
 +                        p0Active == null -> 0
 +                        else -> {
-+                            return@withLock Bundle().apply {
++                            return@changingSims Bundle().apply {
 +                                putBoolean("ok", false)
 +                                putString("status", "SLOT_PICKER_REQUIRED")
 +                                putString("error", "Two eSIMs are already active; choose SIM 1 or SIM 2")
@@ -7181,7 +7277,7 @@ index 0000000..adb11e0
 +                        var switchedToDual = false
 +                        if (!isDualNow) {
 +                            val r = performRouteSwitch(Protocol.DUAL_ESIM)
-+                            if (!r.getBoolean("ok")) return@withLock r
++                            if (!r.getBoolean("ok")) return@changingSims r
 +                            switchedToDual = true
 +                            delay(800)
 +                        }
@@ -7190,7 +7286,7 @@ index 0000000..adb11e0
 +                            Log.w(TAG, "Port 0 enable failed; reverting Dual->Single")
 +                            runCatching { performRouteSwitch(Protocol.ESIM) }
 +                        }
-+                        return@withLock e0
++                        return@changingSims e0
 +                    }
 +
 +                    // chosenSlot == 1 (SIM 2 / Port 1)

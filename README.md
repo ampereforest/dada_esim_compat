@@ -18,9 +18,10 @@ The pinned LPAC patch is applied to the LPAC submodule separately from the OpenE
 - Dual-slot sequence: 13 of 13 steps passed in one uninterrupted run, including slot replacement through the picker and the return of physical SIM 1.
 - No step in either sequence recorded an app crash, native crash or unexpected eSIM-domain denial. Between two steps of the first single-slot loop, OpenEUICC crashed once while opening the dual-eSIM screen: an in-place APK replacement had left a stale package-manager cache entry without the new activity. Give the package folder a newer modification time whenever the APK is replaced in an image.
 - The vendor `mtb` tool is deliberately not allowed to copy the EID into a readable property.
-- Native SIM-management integration is still pending.
+- The dual-slot sequence was repeated after adding `SimSwitchLockGuard`: 13 of 13 steps in one uninterrupted run, and the phone never locked itself (previously four times).
+- A native `Manage eSIM` page inside the stock MagicOS SIM manager uses this bridge on the device. Its sources are not part of this branch, because it is built into a proprietary application.
 
-**Known platform behaviour:** MagicOS locks the phone when a SIM disappears. Operations refuse to start while the phone is locked; if it locks between two steps, the operation waits up to 60 seconds for the user to unlock it.
+**Lock screen behaviour:** stock MagicOS locks the phone when a SIM disappears, and an eSIM change makes SIMs disappear. `SimSwitchLockGuard` raises the exemption that the MagicOS lock screen already has for eSIM changes (`Settings.System` key `esim_switch_enabled_subid`) for the duration of an operation plus eight seconds, then clears it. While it is raised, pulling out a physical SIM does not lock the phone either. At any other time it still does. Operations refuse to start while the phone is locked.
 
 ## Upstream integration history (ColorOS 17)
 
